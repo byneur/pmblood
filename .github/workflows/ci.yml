@@ -30,5 +30,7 @@ jobs:
         run: tests/compare-with-npm.sh
       - name: Damage, delete and move things around the store
         run: tests/shared-store.sh
+      - name: Refuse hostile packages, lockfiles and repositories
+        run: node tests/hostile.js
       - name: Install over a network that breaks
         run: tests/broken-network.sh

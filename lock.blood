@@ -305,22 +305,60 @@ priv fn place_of(name: str, said: str, places: Map<str, u64>) -> Option<u64> {
     places.lookup(if said.contains("@") { said.clone() } else { "$name@$said" })
 }
 
-/// Fails unless package.json and the lockfile ask for the same packages. Without this, a change to
-/// one of them that nobody reviewed in the other would go unnoticed.
-pub fn check_in_sync(project: Project, manifest: str) fails { Error } {
-    let place = if project.path.is_empty() { "package.json" } else { "${project.path}/package.json" }
-    let doc = std.json.Value.parse(manifest) catch { std.json.Bad { .. } => fail Error { message: "$place is not valid JSON" } }
-    let asked: Set<str> = Set.new()
-    for want in pmblood.npm.wants(doc) { let _ = asked.insert(describe(want)) }
-    let locked: Set<str> = Set.new()
-    for want in project.wants { if want.kind != .Workspace { let _ = locked.insert(describe(want)) } }
-    for want in pmblood.npm.wants(doc) {
-        if !locked.contains(describe(want)) { fail Error { message: "$place asks for ${describe(want)}, but $FILE does not; run: pmblood lock" } }
-    }
-    for want in project.wants {
-        if want.kind != .Workspace && !asked.contains(describe(want)) {
-            fail Error { message: "$FILE has ${describe(want)}, but $place does not ask for it; run: pmblood lock" }
+/// Fails unless each package.json and the lockfile ask for the same packages and the lockfile's
+/// answers are among those that package.json accepts. Without this, someone could change what a
+/// project gets with an edit to the lockfile alone, which few people read.
+pub fn check_in_sync(lock: Lock, manifests: Vec<std.json.Value>) fails { Error } {
+    for i in 0..lock.projects.len() {
+        let project = lock.projects[i]
+        let place = place_name(project)
+        let asked: Set<str> = Set.new()
+        for want in pmblood.npm.wants(manifests[i]) { let _ = asked.insert(describe(want)) }
+        let locked: Set<str> = Set.new()
+        for want in project.wants { if want.kind != .Workspace { let _ = locked.insert(describe(want)) } }
+        for want in pmblood.npm.wants(manifests[i]) {
+            if !locked.contains(describe(want)) { fail Error { message: "$place asks for ${describe(want)}, but $FILE does not; run: pmblood lock" } }
         }
+        for want in project.wants {
+            if want.kind != .Workspace && !asked.contains(describe(want)) {
+                fail Error { message: "$FILE has ${describe(want)}, but $place does not ask for it; run: pmblood lock" }
+            }
+            if !is_answer(lock, manifests, i, want) {
+                fail Error { message: "$FILE gives ${told(lock, want)} for ${describe(want)}, which $place does not accept; run: pmblood lock" }
+            }
+        }
+    }
+}
+
+priv fn place_name(project: Project) -> str { if project.path.is_empty() { "package.json" } else { "${project.path}/package.json" } }
+
+/// Whether a want of project `i` leads to something that its package.json accepts.
+priv fn is_answer(lock: Lock, manifests: Vec<std.json.Value>, i: u64, want: Want) -> bool {
+    match want.to {
+        .Package(n) => {
+            let p = lock.packages[n]
+            pmblood.spec.leads_to(want.range, pmblood.spec.Use { asked: want.name.clone(), name: p.name.clone(), version: p.version.clone() })
+        },
+        .Folder(path) => {
+            let .Some(there) = lock.projects.find_index { p => p.path == path } else { return false }
+            let version = pmblood.npm.text(manifests[there], "version")
+            let fits = match pmblood.spec.read(want.name, want.range) {
+                .Workspace(_) => true,
+                .Registry { name, range } => name == want.name && (version.is_empty() || pmblood.spec.accepts(range, version)),
+                .Other => false,
+            }
+            fits && pmblood.npm.text(manifests[there], "name") == want.name && pmblood.npm.has_workspace(manifests[0], path)
+        },
+        // npm leaves out peers that it could not find.
+        .Nothing => want.kind == .Optional || want.kind == .IfPresent || pmblood.npm.is_peer(manifests[i], want.name),
+    }
+}
+
+priv fn told(lock: Lock, want: Want) -> str {
+    match want.to {
+        .Package(n) => "${lock.packages[n].name}@${lock.packages[n].version}",
+        .Folder(path) => printable("./$path"),
+        .Nothing => "nothing",
     }
 }
 
@@ -329,18 +367,37 @@ priv fn describe(want: Want) -> str {
     printable("${want.name}@${want.range}$kind")
 }
 
-/// Fails unless every tarball comes from an allowed server and belongs to the package that it
-/// claims to be. Someone who edits only the lockfile in a pull request, which few people read,
-/// could otherwise point a well-known name at their own code, with a valid hash.
+/// Fails unless the tarball comes from an allowed server and its address is that of the package and
+/// version it claims to be. Someone who edits only the lockfile could otherwise point a well-known
+/// name at their own code, or at an old version with a known hole, with a valid hash.
 pub fn check_source(p: Package, hosts: Vec<str>) fails { Error } {
     let host = host_of(p.url)
     if !hosts.contains(host) {
         fail Error { message: "${p.name} comes from $host, which is not allowed; if you trust it, add: --allow-host $host" }
     }
-    if !p.url.contains("/${p.name}/-/") {
-        fail Error { message: "$FILE says ${p.name}, but downloads another package: ${p.url}" }
-    }
+    if !is_tarball_of(p, host) { fail Error { message: "$FILE says ${p.name} ${p.version}, but downloads something else: ${p.url}" } }
 }
+
+priv fn is_tarball_of(p: Package, host: str) -> bool {
+    let parts = p.name.split("/")
+    let short = parts[parts.len() - 1].clone()
+    // Some old tarballs have no hyphen: express-3.0.0beta2.tgz.
+    let hyphen = p.version.find("-") ?? 0
+    let old = if hyphen > 0 { "${p.version[0..hyphen]}${p.version[hyphen + 1..p.version.len()]}" } else { p.version.clone() }
+    for version in [p.version.clone(), old] {
+        // Some servers repeat the scope in the file's name.
+        for file in [short.clone(), p.name.clone()] {
+            let end = "/${p.name}/-/$file-$version.tgz"
+            if !p.url.ends_with(end) { continue }
+            let before: str = p.url["https://$host".len()..p.url.len() - end.len()].clone()
+            return if host == NPM { before.is_empty() } else { before.is_empty() || is_safe_path(before[1..before.len()]) && is_simple(before) }
+        }
+    }
+    false
+}
+
+/// No characters that end the path of a URL or stand for others.
+priv fn is_simple(path: str) -> bool { !path.contains("?") && !path.contains("#") && !path.contains("%") && !path.contains(";") }
 
 /// The server in an https URL, with its port and anything written before it.
 pub fn host_of(url: str) -> str {
@@ -418,18 +475,43 @@ pub fn is_command(name: str) -> bool { is_safe_path(name) && !name.contains("/")
 /// `1 package`, `2 packages`.
 pub fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
-/// Text from outside, safe to show: a terminal obeys some control characters.
+/// Text from outside, safe to show: a terminal obeys some control characters, and others swap the
+/// order of the letters on the screen.
 pub fn printable(text: str) -> str {
     let out = std.bytes.Bytes.new()
-    for b in std.bytes.of_str(text) { out.push_byte(if b < ' ' || b == 127 { '?' } else { b }) }
+    let i: u64 = 0
+    while i < text.len() {
+        let skip = control_at(text, i)
+        if skip == 0 { out.push_byte(text.byte(i)) } else { out.push_byte('?') }
+        i += std.num.max(skip, 1)
+    }
     out.to_str() ?? "?"
+}
+
+/// The same for text with several lines.
+pub fn printable_lines(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(printable(line)) }
+    std.text.join(out, "\n")
+}
+
+/// How many bytes the control character at `i` has, or 0 if there is none.
+priv fn control_at(text: str, i: u64) -> u64 {
+    let b = text.byte(i)
+    if b < ' ' || b == 127 { return 1 }
+    // The other control codes, U+0080 to U+009F.
+    if b == 0xC2 && i + 1 < text.len() && text.byte(i + 1) < 0xA0 { return 2 }
+    // The ones for the direction of writing: U+202A to U+202E and U+2066 to U+2069.
+    if b != 0xE2 || i + 2 >= text.len() { return 0 }
+    let (c, d) = (text.byte(i + 1), text.byte(i + 2))
+    if c == 0x80 && d >= 0xAA && d <= 0xAE || c == 0x81 && d >= 0xA6 && d <= 0xA9 { 3 } else { 0 }
 }
 
 /// No control characters, quotes or backslashes, so it is safe to print and to put in JSON.
 pub fn is_plain(text: str) -> bool {
     for i in 0..text.len() {
         let b = text.byte(i)
-        if b < ' ' || b == '"' || b == '\\' || b == 127 { return false }
+        if b == '"' || b == '\\' || control_at(text, i) > 0 { return false }
     }
     true
 }

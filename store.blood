@@ -10,6 +10,8 @@ pub struct Place {
     pub name: str
     /// Links to make in its `node_modules`: where, and what each one leads to.
     pub links: Vec<(str, str)>
+    /// The same packages, to compare with what its package.json asks for.
+    pub uses: Vec<pmblood.spec.Use>
 }
 
 /// One package version: a tarball to fetch, check and unpack, and the places to set it up.
@@ -41,6 +43,8 @@ pub struct Site {
     /// are the same if nobody sees them until the whole install is done.
     pub made: str
     pub links: str
+    /// See `pmblood.spec.overrides`.
+    pub overrides: Map<str, Vec<str>>
 }
 
 /// What one thread leaves behind: the first problem, or "", and the jobs to try again.
@@ -278,7 +282,7 @@ priv fn add(site: Site, n: u64, job: Job, split: bool, ready: std.sync.Channel<u
 /// install never leaves half a package behind. Then installs it.
 priv fn finish(site: Site, n: u64, job: Job, index: std.bytes.Bytes)
     needs { std.sys.Fs, pmblood.posix.Posix }
-    fails { std.sys.IoError, std.os.Errno }
+    fails { pmblood.Error, std.sys.IoError, std.os.Errno }
 {
     let root = site.root.clone()
     let tmp = site.tmp.clone()
@@ -303,6 +307,7 @@ pub fn install_stored(site: Site, job: Job) -> str needs { std.sys.Fs, pmblood.p
         for place in job.places { set_up(site, job.sha512, index.view_of(), place)? }
         ""
     } catch {
+        pmblood.Error { message } => explain(job, pmblood.Error { message }),
         std.sys.IoError { path, kind } => explain(job, pmblood.Error { message: "$path: $kind" }),
         std.os.Errno { code } => explain(job, pmblood.Error { message: "cannot link its files (error $code)" }),
     }
@@ -467,12 +472,21 @@ priv fn open_entry(job: Job, h: tar.Header, mut out: Output) needs { pmblood.pos
     }
 }
 
-/// Puts a package next to links to what it uses. What they lead to may not be there yet, but an
-/// install looks for every package it needs, so none ends before they all are.
+/// Puts a package next to links to what it uses, if that is what it asks for. What they lead to may
+/// not be there yet, but an install looks for every package it needs, so none ends before they all
+/// are.
 priv fn set_up(site: Site, sha512: str, bytes: [u8], place: Place)
     needs { std.sys.Fs, pmblood.posix.Posix }
-    fails { std.sys.IoError, std.os.Errno }
+    fails { pmblood.Error, std.sys.IoError, std.os.Errno }
 {
+    if !place.uses.is_empty() {
+        let source = std.sys.Fs.read_text("${entry_path(site.root, sha512)}/package.json") ?? ""
+        let manifest: std.json.Value = std.json.Value.parse(source) ?? .Null
+        let stranger = pmblood.spec.stranger(manifest, place.uses, site.overrides)
+        if !stranger.is_empty() {
+            fail pmblood.Error { message: "pmblood.lock gives it $stranger, which its package.json does not ask for; run: pmblood lock" }
+        }
+    }
     let made = "${site.made}/${place.id}"
     make_dir(made)?
     make_dir("$made/node_modules")?

@@ -297,9 +297,65 @@ priv fn add_uses(mut import: Import, path: str, entry: std.json.Value) fails { p
     import.packages[n].uses.sort_by { a, b => a.name.cmp(b.name) }
 }
 
-priv fn is_peer(entry: std.json.Value, name: str) -> bool {
+pub fn is_peer(entry: std.json.Value, name: str) -> bool {
     let .Some(peers) = entry.get_view("peerDependencies") else { return false }
     peers.get_view(name) is .Some(_)
+}
+
+/// Whether the main package.json counts the folder `path` as one of its workspaces.
+pub fn has_workspace(manifest: std.json.Value, path: str) -> bool {
+    let found = false
+    for pattern in workspaces(manifest) {
+        let excludes = pattern.starts_with("!")
+        let glob = trim_path(if excludes { pattern[1..pattern.len()] } else { pattern })
+        if matches(glob.split("/"), path.split("/")) { found = !excludes }
+    }
+    found
+}
+
+/// The patterns in `"workspaces"`, which can also be inside `{"packages": []}`.
+pub fn workspaces(manifest: std.json.Value) -> Vec<str> {
+    let listed = texts(manifest, "workspaces")
+    if !listed.is_empty() { return listed }
+    let .Some(inside) = manifest.get_view("workspaces") else { return [] }
+    texts(inside, "packages")
+}
+
+/// `./packages/*/` is `packages/*`.
+priv fn trim_path(path: str) -> str {
+    let from: u64 = if path.starts_with("./") { 2 } else { 0 }
+    let to = path.len()
+    while to > from && path.byte(to - 1) == '/' { to -= 1 }
+    path[from..to].clone()
+}
+
+/// Whether a path fits a pattern, both as lists of names. `**` stands for any number of folders.
+priv fn matches(glob: Vec<str>, path: Vec<str>) -> bool {
+    // `fits[j]`: what was read of the pattern fits the first `j` names of the path.
+    let fits: Vec<bool> = [true]
+    for _ in path { fits.push(false) }
+    for part in glob {
+        let next: Vec<bool> = [part == "**" && fits[0]]
+        for j in 0..path.len() {
+            next.push(if part == "**" { fits[j + 1] || next[j] } else { fits[j] && matches_name(part, path[j]) })
+        }
+        fits = move next
+    }
+    fits[path.len()]
+}
+
+/// The same with `*` for any letters, inside one name. A `*` finds no hidden folders.
+priv fn matches_name(glob: str, name: str) -> bool {
+    if name.starts_with(".") && !glob.starts_with(".") { return false }
+    let fits: Vec<bool> = [true]
+    for _ in 0..name.len() { fits.push(false) }
+    for i in 0..glob.len() {
+        let star = glob.byte(i) == '*'
+        let next: Vec<bool> = [star && fits[0]]
+        for j in 0..name.len() { next.push(if star { fits[j + 1] || next[j] } else { fits[j] && glob.byte(i) == name.byte(j) }) }
+        fits = move next
+    }
+    fits[name.len()]
 }
 
 priv fn find_wants(import: Import, path: str, entry: std.json.Value) -> Vec<pmblood.lock.Want> fails { pmblood.lock.Error } {

@@ -43,11 +43,11 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.tasks.PoolTasks, pmblood.posix.Posix } {
         try { command(std.os.args())? } catch {
             Error { message } => {
-                std.sys.Stdio.eprintln("pmblood: $message")
+                std.sys.Stdio.eprintln("pmblood: ${pmblood.lock.printable_lines(message)}")
                 1
             },
             std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("pmblood: ${std.sys.IoError { path, kind }}")
+                std.sys.Stdio.eprintln("pmblood: ${pmblood.lock.printable_lines("${std.sys.IoError { path, kind }}")}")
                 1
             },
         }

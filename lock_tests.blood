@@ -104,41 +104,85 @@ test "integrity picks sha512 and decodes it" {
     assert sha512_hex("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=") is .None
 }
 
-priv fn source_refusal(url: str) -> str {
+priv fn source_refusal(name: str, version: str, url: str) -> str {
     try {
-        let lock = read("pmblood.lock 1\n\nproject .\n\npackage lodash 4.17.21\n  url $url\n  sha512 $EMPTY\n")?
-        check_source(lock.packages[0], [NPM.clone()])?
+        let lock = read("pmblood.lock 1\n\nproject .\n\npackage $name $version\n  url $url\n  sha512 $EMPTY\n")?
+        check_source(lock.packages[0], [NPM.clone(), "other.example"])?
         "accepted"
     } catch { Error { message } => message }
 }
 
-test "a tarball must come from an allowed server and be the package it says" {
-    assert source_refusal("https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz") == "accepted"
-    assert source_refusal("https://evil.example/lodash/-/lodash-4.17.21.tgz").contains("not allowed")
-    assert source_refusal("https://registry.npmjs.org@evil.example/lodash/-/l.tgz").contains("not allowed")
-    assert source_refusal("https://registry.npmjs.org.evil.example/lodash/-/l.tgz").contains("not allowed")
-    assert source_refusal("https://registry.npmjs.org/evil/-/evil-1.0.0.tgz").contains("another package")
+priv fn lodash_refusal(url: str) -> str { source_refusal("lodash", "4.17.21", url) }
+
+test "a tarball must come from an allowed server and be the package and version it says" {
+    assert lodash_refusal("https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz") == "accepted"
+    for host in ["evil.example", "registry.npmjs.org@evil.example", "registry.npmjs.org.evil.example", "registry.npmjs.org:444"] {
+        assert lodash_refusal("https://$host/lodash/-/lodash-4.17.21.tgz").contains("not allowed")
+    }
+    for path in [
+        "evil/-/evil-1.0.0.tgz", "lodash/-/lodash-4.17.20.tgz", "evil/-/evil-1.0.0.tgz?/lodash/-/lodash-4.17.21.tgz",
+        "evil/-/evil-1.0.0.tgz#/lodash/-/lodash-4.17.21.tgz", "evil/lodash/-/lodash-4.17.21.tgz", "lodash/-/lodash-4.17.21.tgz?",
+    ] { assert lodash_refusal("https://registry.npmjs.org/$path").contains("something else") }
+    assert lodash_refusal("https://other.example/api/npm/lodash/-/lodash-4.17.21.tgz") == "accepted"
+    assert lodash_refusal("https://other.example/evil/-/evil-1.0.0.tgz?/lodash/-/lodash-4.17.21.tgz").contains("something else")
+    assert lodash_refusal("https://other.example/a/%2e%2e/lodash/-/lodash-4.17.21.tgz").contains("something else")
+    assert source_refusal("@a/b", "1.0.0", "https://registry.npmjs.org/@a/b/-/b-1.0.0.tgz") == "accepted"
+    assert source_refusal("@a/b", "1.0.0", "https://other.example/@a/b/-/@a/b-1.0.0.tgz") == "accepted"
+    assert source_refusal("express", "3.0.0-beta2", "https://registry.npmjs.org/express/-/express-3.0.0beta2.tgz") == "accepted"
 }
 
-priv fn answer(manifest: str) -> str {
+/// What `check_in_sync` says about a lockfile with these lines for the project.
+priv fn answer(wants: str, manifest: str) -> str {
+    let folder = "{\"name\":\"w\",\"version\":\"2.0.0\"}"
     try {
-        let lock = read("pmblood.lock 1\n\nproject .\n  needs a 1.0.0 ^1\n  dev b 1.0.0 *\n\npackage a 1.0.0\n  sha512 $EMPTY\n\npackage b 1.0.0\n  sha512 $EMPTY\n")?
-        check_in_sync(lock.projects[0], manifest)?
+        let lock = read("pmblood.lock 1\n\nproject .\n$wants\nproject packages/w\n\npackage a 1.0.0\n  sha512 $EMPTY\n\npackage b 1.0.0\n  sha512 $EMPTY\n")?
+        let docs: Vec<std.json.Value> = [std.json.Value.parse(manifest)?, std.json.Value.parse(folder)?]
+        check_in_sync(lock, docs)?
         "same"
-    } catch { Error { message } => message }
+    } catch {
+        Error { message } => message,
+        std.json.Bad { .. } => "not JSON",
+    }
 }
 
 test "package.json and the lockfile must ask for the same" {
-    assert answer("{\"dependencies\":{\"a\":\"^1\"},\"devDependencies\":{\"b\":\"*\"},\"scripts\":{\"x\":\"y\"}}") == "same"
-    assert answer("{\"dependencies\":{\"a\":\"^2\"},\"devDependencies\":{\"b\":\"*\"}}").contains("asks for a@^2")
-    assert answer("{\"dependencies\":{\"a\":\"^1\"}}").contains("has b@* (dev)")
+    let locked = "  needs a 1.0.0 ^1\n  dev b 1.0.0 *\n"
+    assert answer(locked, "{\"dependencies\":{\"a\":\"^1\"},\"devDependencies\":{\"b\":\"*\"},\"scripts\":{\"x\":\"y\"}}") == "same"
+    assert answer(locked, "{\"dependencies\":{\"a\":\"^2\"},\"devDependencies\":{\"b\":\"*\"}}").contains("asks for a@^2")
+    assert answer(locked, "{\"dependencies\":{\"a\":\"^1\"}}").contains("has b@* (dev)")
     // Moving something out of development changes what --prod installs.
-    assert answer("{\"dependencies\":{\"a\":\"^1\",\"b\":\"*\"}}").contains("asks for b@*,")
-    assert answer("nope").contains("not valid JSON")
+    assert answer(locked, "{\"dependencies\":{\"a\":\"^1\",\"b\":\"*\"}}").contains("asks for b@*,")
+}
+
+priv fn asks(name: str, range: str, workspaces: str) -> str {
+    "{\"dependencies\":{\"$name\":\"$range\"},\"workspaces\":[\"$workspaces\"]}"
+}
+
+test "the lockfile alone cannot change what a project gets" {
+    assert answer("  needs a 1.0.0 ^1\n", asks("a", "^1", "packages/*")) == "same"
+    assert answer("  needs a 1.0.0 latest\n", asks("a", "latest", "packages/*")) == "same"
+    assert answer("  needs a b@1.0.0 npm:b@^1\n", asks("a", "npm:b@^1", "packages/*")) == "same"
+    // Another version, another package, a folder and nothing.
+    assert answer("  needs a 1.0.0 ^2\n", asks("a", "^2", "packages/*")).contains("gives a@1.0.0 for a@^2")
+    assert answer("  needs a b@1.0.0 ^1\n", asks("a", "^1", "packages/*")).contains("gives b@1.0.0 for a@^1")
+    assert answer("  needs a 1.0.0 npm:b@^1\n", asks("a", "npm:b@^1", "packages/*")).contains("gives a@1.0.0")
+    assert answer("  needs a ./packages/w ^2\n", asks("a", "^2", "packages/*")).contains("gives ./packages/w")
+    assert answer("  needs a - ^1\n", asks("a", "^1", "packages/*")).contains("gives nothing")
+}
+
+test "only the project's own workspaces can stand for a package" {
+    for range in ["workspace:*", "^2", "*"] { assert answer("  needs w ./packages/w $range\n", asks("w", range, "packages/*")) == "same" }
+    assert answer("  needs w ./packages/w ^3\n", asks("w", "^3", "packages/*")).contains("does not accept")
+    assert answer("  needs w ./packages/w ^2\n", asks("w", "^2", "apps/*")).contains("does not accept")
 }
 
 test "names cannot send commands to the terminal" {
     assert printable("a\x1b[2Jb") == "a?[2Jb"
+    // The one-letter version of the same, and one that writes the rest backwards.
+    assert printable("a\u{9b}2Jb") == "a?2Jb"
+    assert printable("a\u{202e}b") == "a?b"
+    assert printable("ñ — 日本") == "ñ — 日本"
+    assert !is_plain("a\u{9b}b") && is_plain("ñ")
 }
 
 test "tools that cannot leave the project are recognised" {

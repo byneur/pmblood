@@ -1,0 +1,48 @@
+namespace pmblood.semver
+
+priv fn fits(asked: str, version: str) -> bool {
+    match (range(asked), parse(version)) {
+        (.Some(r), .Some(v)) => r.admits(v),
+        _ => false,
+    }
+}
+
+test "ranges have the versions that npm says" {
+    for (asked, yes, no) in [
+        ("^1.2.3", "1.9.0", "2.0.0"), ("^0.2.3", "0.2.9", "0.3.0"), ("^0.0.3", "0.0.3", "0.0.4"), ("^0.0", "0.0.9", "0.1.0"),
+        ("~1.2.3", "1.2.9", "1.3.0"), ("~> 1.2", "1.2.0", "1.3.0"), ("~1", "1.9.0", "2.0.0"),
+        ("1.2.x", "1.2.9", "1.3.0"), ("1", "1.9.9", "2.0.0"), ("*", "9.9.9", "9.9.9-beta"), ("", "0.0.0", "0.0.0-0"),
+        (">1.2", "1.3.0", "1.2.9"), ("<=1.2", "1.2.9", "1.3.0"), (">= 1.2.3 < 2", "1.2.3", "2.0.0-beta"),
+        ("1.2 - 2.3", "2.3.9", "2.4.0"), ("1.2.3 - 2.3.4", "2.3.4", "2.3.5"), ("^1 || ^3", "3.1.0", "2.0.0"),
+        ("=v1.2.3", "1.2.3", "1.2.4"), ("1.2.3+build", "1.2.3", "1.2.4"),
+    ] {
+        assert fits(asked, yes)
+        assert !fits(asked, no)
+    }
+}
+
+test "nobody gets a beta without asking" {
+    assert !fits("^1.2.3", "1.3.0-beta")
+    assert !fits(">=1.0.0", "2.0.0-beta")
+    assert fits("^1.2.3-beta.2", "1.2.3-beta.10")
+    assert !fits("^1.2.3-beta.2", "1.2.4-beta.3")
+}
+
+test "what is not a range or a version is a tag" {
+    for text in ["latest", "next", "<", "1.2.3.4", "beta-1"] { assert range(text) is .None }
+    for text in ["1.2", "x", "", "99999999999999999999.0.0"] { assert parse(text) is .None }
+}
+
+priv fn in_order(first: str, second: str) -> bool {
+    match (parse(first), parse(second)) {
+        (.Some(a), .Some(b)) => compare(a, b) == .Less && compare(b, a) == .Greater && compare(a, a) == .Equal,
+        _ => false,
+    }
+}
+
+test "versions are in npm's order" {
+    let order = ["1.0.0-0", "1.0.0-2", "1.0.0-10", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-beta", "1.0.0", "1.0.1", "1.1.0", "2.0.0", "10.0.0"]
+    for i in 1..order.len() {
+        assert in_order(order[i - 1], order[i])
+    }
+}

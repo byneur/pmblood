@@ -37,7 +37,11 @@ pub fn run(dir: str, options: Options) -> str
     let local = options.local || !reason.is_empty()
     let paths = pmblood.lock.project_paths(source)
     let manifests: Vec<str> = []
-    for path in paths { manifests.push(read_manifest(below(here, path))?) }
+    for path in paths {
+        // A repository could have a link to someone's other project here.
+        if std.sys.Fs.resolve(below(here, path))? != below(here, path) { fail pmblood.Error { message: "$path is a link to another folder" } }
+        manifests.push(read_manifest(below(here, path))?)
+    }
     let mark = fingerprint(source, manifests, platform, options.prod, local, here, epoch(root)?)
     if !options.force {
         let same = !paths.is_empty()
@@ -57,7 +61,7 @@ pub fn run(dir: str, options: Options) -> str
 
     let lock = pmblood.lock.read(source) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
     let plan = pmblood.graph.plan(lock, platform, options.prod) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
-    check(lock, plan, manifests, options.hosts)?
+    let overrides = check(lock, plan, manifests, options.hosts)?
     // Keeps `pmblood prune` out until the links are in place.
     let guard = hold(root, .Shared)?
     defer { let _ = try std.sys.Fs.close(move guard) }
@@ -73,9 +77,9 @@ pub fn run(dir: str, options: Options) -> str
     sweep(root, "tmp-", tmp)
     sweep(here, ".pmblood-", staged)
     let site = if local {
-        pmblood.store.Site { root: root.clone(), tmp: tmp.clone(), made: "$staged/0/$LOCAL", links: "$staged/0/$LOCAL" }
+        pmblood.store.Site { root: root.clone(), tmp: tmp.clone(), made: "$staged/0/$LOCAL", links: "$staged/0/$LOCAL", overrides }
     } else {
-        pmblood.store.Site { root: root.clone(), tmp: tmp.clone(), made: "$tmp/made", links: "$root/links" }
+        pmblood.store.Site { root: root.clone(), tmp: tmp.clone(), made: "$tmp/made", links: "$root/links", overrides }
     }
     std.sys.Fs.make_dir_all(site.links)?
     std.sys.Fs.make_dir_all(site.made)?
@@ -207,10 +211,19 @@ pub fn replace(made: str, target: str, aside: str) needs { std.sys.Fs } fails { 
 }
 
 /// Everything the lockfile must prove before anything is downloaded.
-priv fn check(lock: pmblood.lock.Lock, plan: pmblood.graph.Plan, manifests: Vec<str>, hosts: Vec<str>) fails { pmblood.Error } {
+/// Fails if the lockfile says something that the projects do not ask for. Returns the main one's
+/// overrides.
+priv fn check(lock: pmblood.lock.Lock, plan: pmblood.graph.Plan, manifests: Vec<str>, hosts: Vec<str>) -> Map<str, Vec<str>> fails { pmblood.Error } {
     try {
         for mount in plan.mounts { pmblood.lock.check_source(lock.packages[mount.package], hosts)? }
-        for i in 0..lock.projects.len() { pmblood.lock.check_in_sync(lock.projects[i], manifests[i])? }
+        let docs: Vec<std.json.Value> = []
+        for i in 0..manifests.len() {
+            docs.push(std.json.Value.parse(manifests[i]) catch {
+                std.json.Bad { .. } => fail pmblood.lock.Error { message: "${below(".", lock.projects[i].path)}/package.json is not valid JSON" },
+            })
+        }
+        pmblood.lock.check_in_sync(lock, docs)?
+        pmblood.spec.overrides(docs[0])
     } catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
 }
 
@@ -218,8 +231,10 @@ pub fn read_manifest(dir: str) -> str needs { std.sys.Fs } fails { pmblood.Error
     std.sys.Fs.read_text("$dir/package.json") catch { _ => fail pmblood.Error { message: "cannot read $dir/package.json" } }
 }
 
-/// Changes when anything that decides the result does. Links to the store stop working if it is
-/// deleted, and `pmblood prune` finds a project by its path, so those count too.
+/// Changes when anything that decides the result does. The store's epoch is a secret of this
+/// machine, so nobody can put a `node_modules` in a repository that passes for one made here. Links
+/// to the store stop working if it is deleted, which changes the epoch, and `pmblood prune` finds a
+/// project by its path, so that counts too.
 priv fn fingerprint(source: str, manifests: Vec<str>, platform: pmblood.lock.Platform, prod: bool, local: bool, here: str, epoch: str) -> str {
     let sha = std.crypto.Sha512.new()
     sha.update(std.bytes.of_str(source).view_of())
@@ -227,11 +242,12 @@ priv fn fingerprint(source: str, manifests: Vec<str>, platform: pmblood.lock.Pla
         sha.update(b"\0")
         sha.update(std.bytes.of_str(manifest).view_of())
     }
-    if !local { sha.update(std.bytes.of_str("\0$here\0$epoch").view_of()) }
+    sha.update(std.bytes.of_str("\0$epoch").view_of())
+    if !local { sha.update(std.bytes.of_str("\0$here").view_of()) }
     let digest: Vec<u8> = []
     for b in sha.finish() { digest.push(b) }
     let kind = "${if prod { "prod" } else { "all" }} ${if local { "local" } else { "shared" }}"
-    "3 $kind ${platform.os} ${platform.cpu} ${platform.libc} ${std.text.to_hex(digest)}\n"
+    "4 $kind ${platform.os} ${platform.cpu} ${platform.libc} ${std.text.to_hex(digest)}\n"
 }
 
 pub fn host() -> pmblood.lock.Platform needs { std.sys.Fs, std.sys.Env } fails { pmblood.Error, std.sys.IoError } {
@@ -252,11 +268,13 @@ pub fn host() -> pmblood.lock.Platform needs { std.sys.Fs, std.sys.Env } fails {
 }
 
 pub fn store_root() -> str needs { std.sys.Env } fails { pmblood.Error } {
-    if std.sys.Env.var("PMBLOOD_STORE") is .Some(path) && path.starts_with("/") { return path }
-    let .Some(home) = std.sys.Env.var("HOME") else {
-        fail pmblood.Error { message: "HOME is not set; set PMBLOOD_STORE to an absolute path" }
-    }
-    "$home/.pmblood/store"
+    let given = std.sys.Env.var("PMBLOOD_STORE") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = if given.starts_with("/") { given } else { "$home/.pmblood/store" }
+    if !root.starts_with("/") { fail pmblood.Error { message: "HOME is not set; set PMBLOOD_STORE to an absolute path" } }
+    // It goes in curl's config, between quotes.
+    if !pmblood.lock.is_plain(root) { fail pmblood.Error { message: "the store's path cannot have quotes, backslashes or control characters" } }
+    root
 }
 
 /// One job per tarball, even when a package is set up in several ways.
@@ -298,7 +316,12 @@ priv fn place_of(lock: pmblood.lock.Lock, plan: pmblood.graph.Plan, m: u64) -> p
         let path = if link.name == name { "$name/node_modules/$name" } else { link.name.clone() }
         links.push((path.clone(), "${climb(path)}../../${inside(lock, plan, link.to)}"))
     }
-    pmblood.store.Place { id: mount.id.clone(), name, links: move links }
+    let uses: Vec<pmblood.spec.Use> = []
+    for link in mount.links {
+        let p = lock.packages[plan.mounts[link.to].package]
+        uses.push(pmblood.spec.Use { asked: link.name.clone(), name: p.name.clone(), version: p.version.clone() })
+    }
+    pmblood.store.Place { id: mount.id.clone(), name, links: move links, uses: move uses }
 }
 
 /// Where a package is, from the folder that has them all.
@@ -384,7 +407,7 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>, attem
     }
     let tmp = "${site.tmp}/again"
     std.sys.Fs.make_dir_all(tmp)?
-    fetch(pmblood.store.Site { root: site.root.clone(), tmp, made: site.made.clone(), links: site.links.clone() }, move retry, attempt + 1)?
+    fetch(pmblood.store.Site { tmp, ..site.clone() }, move retry, attempt + 1)?
 }
 
 /// `../` once for each folder in `path`.

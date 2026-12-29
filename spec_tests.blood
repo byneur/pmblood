@@ -1,0 +1,34 @@
+namespace pmblood.spec
+
+test "dependencies can be aliases, tags or workspaces" {
+    assert read("a", "^1") is .Registry { name, range } && name == "a" && range == "^1"
+    assert read("a", "npm:@s/b@^1") is .Registry { name, range } && name == "@s/b" && range == "^1"
+    assert read("a", "npm:b") is .Registry { name, range } && name == "b" && range == ""
+    assert read("a", "workspace:^") is .Workspace(_)
+    for text in ["git+https://x/y.git", "user/repo", "file:../x", "https://x/y.tgz", "npm:../x", "npm:"] { assert read("a", text) is .Other }
+}
+
+const PACKAGE: str = "{\"dependencies\":{\"a\":\"^1\",\"old\":\"npm:new@^2\"},\"peerDependencies\":{\"react\":\"^17\"}}"
+
+priv fn refused(project: str, asked: str, name: str, version: str) -> str {
+    let rules = std.json.Value.parse(project) ?? .Null
+    let manifest = std.json.Value.parse(PACKAGE) ?? .Null
+    stranger(manifest, [Use { asked: asked.clone(), name: name.clone(), version: version.clone() }], overrides(rules))
+}
+
+test "a package gets only what its own package.json asks for" {
+    assert refused("{}", "a", "a", "1.2.0") == ""
+    assert refused("{}", "old", "new", "2.0.0") == ""
+    assert refused("{}", "react", "react", "19.0.0") == ""
+    assert refused("{}", "a", "a", "0.9.0") == "a@0.9.0"
+    assert refused("{}", "a", "evil", "1.2.0") == "evil@1.2.0 as a"
+    assert refused("{}", "react", "evil", "17.0.0") == "evil@17.0.0 as react"
+    assert refused("{}", "unknown", "evil", "1.0.0") == "evil@1.0.0 as unknown"
+}
+
+test "overrides change what packages ask for" {
+    assert refused("{\"overrides\":{\"a\":\"3.0.0\"}}", "a", "a", "3.0.0") == ""
+    assert refused("{\"overrides\":{\"a\":\"3.0.0\"}}", "a", "a", "4.0.0") == "a@4.0.0"
+    assert refused("{\"overrides\":{\"p\":{\"a@^1\":\"npm:fork@^5\"}}}", "a", "fork", "5.1.0") == ""
+    assert refused("{\"dependencies\":{\"a\":\"^3\"},\"overrides\":{\"p\":{\"a\":{\".\":\"$$a\"}}}}", "a", "a", "3.1.0") == ""
+}

@@ -1,0 +1,114 @@
+/// What a package.json can write after a dependency's name.
+namespace pmblood.spec
+
+pub enum Spec {
+    /// Some version of a package in a registry. `name` is not the one that the code asks for if the
+    /// dependency is an alias, as in `"old-react": "npm:react@^17"`. `range` can also be a tag.
+    Registry { name: str, range: str }
+    /// Another folder of the same repository.
+    Workspace(str)
+    /// From git, a folder or a web page.
+    Other
+}
+
+pub fn read(asked: str, text: str) -> Spec {
+    let spec = text.trim()
+    if spec.starts_with("workspace:") { return .Workspace(spec["workspace:".len()..spec.len()].clone()) }
+    if spec.starts_with("npm:") {
+        let full: str = spec["npm:".len()..spec.len()].clone()
+        // The first letter can be the `@` of a scope.
+        let at: Option<u64> = if full.is_empty() { .None } else { try full[1..full.len()].find("@") }
+        let end = if at is .Some(n) { n + 1 } else { full.len() }
+        let name: str = full[0..end].clone()
+        if !pmblood.lock.is_name(name) { return .Other }
+        return .Registry { name, range: if end < full.len() { full[end + 1..full.len()].clone() } else { "" } }
+    }
+    if spec.contains(":") || spec.contains("/") { return .Other }
+    .Registry { name: asked.clone(), range: spec.clone() }
+}
+
+/// Whether anything goes, betas too if that is what the registry offers.
+pub fn is_any(range: str) -> bool { range.is_empty() || range == "*" }
+
+/// Whether `range` lets a package have this version. A tag lets it have any: only the registry knows.
+pub fn accepts(range: str, version: str) -> bool {
+    if is_any(range) { return true }
+    let .Some(asked) = pmblood.semver.range(range) else { return true }
+    if pmblood.semver.parse(version) is .Some(v) { asked.admits(v) } else { false }
+}
+
+/// A package that a project or another package gets, by the name that its code asks for.
+pub struct Use {
+    pub asked: str
+    pub name: str
+    pub version: str
+}
+
+/// Whether someone who writes `text` after the name can get this.
+pub fn leads_to(text: str, use: Use) -> bool {
+    match read(use.asked, text) {
+        .Registry { name, range } => name == use.name && accepts(range, use.version),
+        _ => false,
+    }
+}
+
+/// What the main project's `"overrides"` can give to each name instead of what packages ask for.
+pub fn overrides(manifest: std.json.Value) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let .Some(found) = manifest.get_view("overrides") else { return out }
+    collect(manifest, found, mut out, 0)
+    out
+}
+
+priv fn collect(manifest: std.json.Value, rules: std.json.Value, mut out: Map<str, Vec<str>>, depth: u64) {
+    if depth > 32 { return }
+    match rules {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let name = name_of(keys.get(i))
+            let value = values.get(i)
+            let text = value.as_str() ?? pmblood.npm.text(value, ".")
+            // `$react` is what the project itself asks for.
+            if text.starts_with("$") { text = direct(manifest, text[1..text.len()]) }
+            if !text.is_empty() {
+                let known = out.lookup(name) ?? []
+                known.push(text)
+                out.insert(name, move known)
+            }
+            collect(manifest, value, mut out, depth + 1)
+        },
+        _ => (),
+    }
+}
+
+/// `react` in `react@^17`.
+priv fn name_of(key: str) -> str {
+    let at: Option<u64> = if key.is_empty() { .None } else { try key[1..key.len()].find("@") }
+    if at is .Some(n) { key[0..n + 1].clone() } else { key.clone() }
+}
+
+priv fn direct(manifest: std.json.Value, name: str) -> str {
+    for want in pmblood.npm.wants(manifest) { if want.name == name { return want.range.clone() } }
+    ""
+}
+
+/// The first thing that a package gets and did not ask for in its own package.json, or "". That file
+/// came in the tarball, whose hash was checked, so an edit to the lockfile cannot change it.
+pub fn stranger(manifest: std.json.Value, uses: Vec<Use>, overrides: Map<str, Vec<str>>) -> str {
+    for use in uses {
+        let good = use.asked == use.name
+        for field in ["peerDependencies", "dependencies", "optionalDependencies"] {
+            let .Some(found) = manifest.get_view(field) else { continue }
+            let .Some(text) = found.get_view(use.asked) else { continue }
+            let text = pmblood.npm.text_of(text)
+            // A project can have a version that a peer does not like: npm only warns.
+            good = if field == "peerDependencies" {
+                read(use.asked, text) is .Registry { name, .. } && name == use.name
+            } else {
+                leads_to(text, use)
+            }
+        }
+        for text in overrides.lookup(use.asked) ?? [] { good = good || leads_to(text, use) }
+        if !good { return if use.asked == use.name { "${use.name}@${use.version}" } else { "${use.name}@${use.version} as ${use.asked}" } }
+    }
+    ""
+}

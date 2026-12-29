@@ -66,9 +66,10 @@ python3 bench/measure.py --rounds 15
 ## Seguridad
 
 - **Nunca ejecuta scripts de instalación.** Avisa de qué paquetes los tienen; si te fías de uno y lo necesita: `pmblood rebuild NOMBRE`.
-- **Solo descarga de `registry.npmjs.org`** y exige que cada URL sea la del paquete que dice ser. `--allow-host` permite otro servidor.
+- **Solo descarga de `registry.npmjs.org`** y exige que cada URL sea exactamente la del paquete y la versión que dice ser. `--allow-host` permite otro servidor.
 - **Exige SHA-512** y lo comprueba antes de guardar o enlazar nada.
-- **`package.json` y `pmblood.lock` deben coincidir.**
+- **Editar solo el lockfile no cuela nada.** Lo que da a tu proyecto tiene que cumplir tu `package.json`, y lo que da a cada paquete, el `package.json` que ese paquete trae en su tarball. Sí puede elegir una versión antigua que aún cumpla el rango: para eso está `pmblood audit`.
+- **Un repositorio no puede traer su propio `node_modules`:** pmblood solo da por bueno el que hizo en esta máquina.
 - **Un proyecto no puede alterar los paquetes de otro:** el nombre de cada paquete en el almacén sale de su contenido y del de todo lo que usa, y pmblood lo calcula siempre, sin fiarse del lockfile.
 - **Espera de 24 horas:** `lock`, `add`, `remove` y `update` ignoran versiones recién publicadas, salvo con `--now`.
 - **Rechaza tarballs** con rutas o enlaces hacia fuera de su carpeta, de más de 1 GiB, o de más de 2 GiB descomprimidos.
@@ -92,6 +93,7 @@ blood check && blood test && blood lint
 tests/compare-with-npm.sh   # cada paquete encuentra las mismas versiones y archivos que con npm
 tests/shared-store.sh       # daña, borra y mueve cosas, y comprueba que se recupera
 tests/broken-network.sh     # instala con descargas que se cortan
+node tests/hostile.js       # tarballs, lockfiles y repositorios maliciosos
 ```
 
 GitHub ejecuta todo esto en cada cambio.
@@ -101,6 +103,7 @@ GitHub ejecuta todo esto en cada cambio.
 | `main.blood` | Comandos y opciones |
 | `lock.blood` | Lee, escribe y comprueba `pmblood.lock` |
 | `npm.blood` | Convierte `package-lock.json` |
+| `semver.blood`, `spec.blood` | Versiones y rangos, con las reglas de npm; qué puede pedir un `package.json` |
 | `graph.blood` | Elige los paquetes de esta máquina y les da nombre en el almacén |
 | `install.blood` | Orden de la instalación y cambio de `node_modules` |
 | `store.blood` | Descarga, comprueba, descomprime y prepara los paquetes |

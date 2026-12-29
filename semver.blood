@@ -1,0 +1,303 @@
+/// Versions and ranges, by the same rules as npm: those of its `semver` library in its loose mode.
+namespace pmblood.semver
+
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    /// `beta.1` in `2.0.0-beta.1`, or "".
+    pub pre: str
+}
+
+@derive(Eq, Copy)
+priv enum Op {
+    Less
+    LessEqual
+    Equal
+    GreaterEqual
+    Greater
+}
+
+priv struct Comparator {
+    op: Op
+    version: Version
+}
+
+/// What `^1.2.3 || >=2 <3` admits: a version that passes every comparator of one of the lists.
+pub struct Range {
+    any_of: Vec<Vec<Comparator>>
+}
+
+/// A version that may lack its last parts, or have `x` in them.
+priv struct Partial {
+    major: Option<u64>
+    minor: Option<u64>
+    patch: Option<u64>
+    pre: str
+}
+
+/// JavaScript cannot count further, so npm takes no larger number.
+const LARGEST: u64 = 9_007_199_254_740_991
+const LONGEST: u64 = 256
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_identifier(b: u8) -> bool { is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' }
+
+/// Where the identifiers separated by dots that start at `from` end; `from` if there are none.
+priv fn identifiers_end(text: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        let start = at
+        while at < text.len() && is_identifier(text.byte(at)) { at += 1 }
+        if at == start { return if start == from { from } else { start - 1 } }
+        if at >= text.len() || text.byte(at) != '.' { return at }
+        at += 1
+    }
+}
+
+/// Reads all of `text`, with any `v`, `=` or space before it.
+priv fn partial(text: str) -> Option<Partial> {
+    let at: u64 = 0
+    while at < text.len() && (text.byte(at) == 'v' || text.byte(at) == '=' || text.byte(at) == ' ') { at += 1 }
+    let parts: Vec<Option<u64>> = []
+    loop {
+        let start = at
+        if at < text.len() && (text.byte(at) == 'x' || text.byte(at) == 'X' || text.byte(at) == '*') {
+            at += 1
+            parts.push(.None)
+        } else {
+            while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+            let number: Option<u64> = try std.num.parse_u64(text[start..at])
+            let .Some(n) = number else { return .None }
+            if n > LARGEST { return .None }
+            parts.push(.Some(n))
+        }
+        if parts.len() == 3 || at >= text.len() || text.byte(at) != '.' { break }
+        at += 1
+    }
+    let pre = ""
+    if parts.len() == 3 {
+        // The hyphen can be missing, as in 3.0.0beta2.
+        let start = if at + 1 < text.len() && text.byte(at) == '-' && is_identifier(text.byte(at + 1)) { at + 1 } else { at }
+        let end = identifiers_end(text, start)
+        pre = text[start..end].clone()
+        at = end
+        if at < text.len() && text.byte(at) == '+' {
+            let build = identifiers_end(text, at + 1)
+            if build > at + 1 { at = build }
+        }
+    }
+    if at != text.len() { return .None }
+    .Some(Partial {
+        major: parts[0],
+        minor: if parts.len() > 1 { parts[1] } else { .None },
+        patch: if parts.len() > 2 { parts[2] } else { .None },
+        pre,
+    })
+}
+
+pub fn parse(text: str) -> Option<Version> {
+    let trimmed = text.trim()
+    if trimmed.len() > LONGEST { return .None }
+    let p = partial(trimmed)?
+    .Some(Version { major: p.major?, minor: p.minor?, patch: p.patch?, pre: p.pre.clone() })
+}
+
+pub fn compare(a: Version, b: Version) -> std.Ordering {
+    if a.major != b.major { return a.major.cmp(b.major) }
+    if a.minor != b.minor { return a.minor.cmp(b.minor) }
+    if a.patch != b.patch { return a.patch.cmp(b.patch) }
+    // 2.0.0-beta comes before 2.0.0.
+    if a.pre.is_empty() || b.pre.is_empty() { return a.pre.is_empty().cmp(b.pre.is_empty()) }
+    let mine = a.pre.split(".")
+    let theirs = b.pre.split(".")
+    for i in 0..std.num.min(mine.len(), theirs.len()) {
+        let order = compare_identifiers(mine[i], theirs[i])
+        if order != .Equal { return order }
+    }
+    mine.len().cmp(theirs.len())
+}
+
+/// Numbers by their value and before words.
+priv fn compare_identifiers(a: str, b: str) -> std.Ordering {
+    let mine = is_number(a)
+    let theirs = is_number(b)
+    if mine != theirs { return theirs.cmp(mine) }
+    if !mine { return a.cmp(b) }
+    let x = without_zeros(a)
+    let y = without_zeros(b)
+    if x.len() != y.len() { x.len().cmp(y.len()) } else { x.cmp(y) }
+}
+
+priv fn is_number(text: str) -> bool {
+    for i in 0..text.len() { if !is_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn without_zeros(text: str) -> str {
+    let at: u64 = 0
+    while at + 1 < text.len() && text.byte(at) == '0' { at += 1 }
+    text[at..text.len()].clone()
+}
+
+/// Nothing if `text` is not a range: it can be a tag, such as `latest`.
+pub fn range(text: str) -> Option<Range> {
+    let out = Range { any_of: [] }
+    for part in one_space(text).split("||") {
+        if list_of(part.trim()) is .Some(list) { out.any_of.push(list) }
+    }
+    if out.any_of.is_empty() { .None } else { .Some(out) }
+}
+
+/// Reads comparators with spaces between them. npm ignores a word that it does not understand if
+/// another one makes sense.
+priv fn list_of(text: str) -> Option<Vec<Comparator>> {
+    if hyphen(text) is .Some(list) { return .Some(list) }
+    let out: Vec<Comparator> = []
+    let valid = false
+    // `>= 1.2` is one word.
+    let before = ""
+    for piece in text.split(" ") {
+        if is_operator(piece) && !piece.is_empty() {
+            before.push(piece)
+            continue
+        }
+        let word = "$before$piece"
+        before = ""
+        let .Some(found) = comparators(without_build(word)) else { continue }
+        valid = true
+        for c in found { out.push(c.clone()) }
+    }
+    if valid { .Some(out) } else { .None }
+}
+
+priv fn is_operator(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '<' && b != '>' && b != '=' && b != '~' && b != '^' { return false }
+    }
+    true
+}
+
+priv fn without_build(word: str) -> str {
+    let at = word.find("+") ?? word.len()
+    let end = if at < word.len() { identifiers_end(word, at + 1) } else { at }
+    if end > at + 1 { "${word[0..at]}${word[end..word.len()]}" } else { word.clone() }
+}
+
+priv fn at_least(major: u64, minor: u64, patch: u64, pre: str) -> Comparator {
+    Comparator { op: .GreaterEqual, version: Version { major, minor, patch, pre: pre.clone() } }
+}
+
+/// Before the version and before what leads to it: `<2.0.0-0` leaves 2.0.0-beta out too.
+priv fn before(major: u64, minor: u64, patch: u64) -> Comparator {
+    Comparator { op: .Less, version: Version { major, minor, patch, pre: "0" } }
+}
+
+/// `1.2.3 - 2.3`
+priv fn hyphen(text: str) -> Option<Vec<Comparator>> {
+    let sides = text.split(" - ")
+    if sides.len() != 2 { return .None }
+    let from = partial(sides[0].trim())?
+    let to = partial(sides[1].trim())?
+    let out: Vec<Comparator> = []
+    if from.major is .Some(major) {
+        let whole = from.minor is .Some(_) && from.patch is .Some(_)
+        out.push(at_least(major, from.minor ?? 0, if from.minor is .Some(_) { from.patch ?? 0 } else { 0 }, if whole { from.pre } else { "" }))
+    }
+    if to.major is .Some(major) {
+        match (to.minor, to.patch) {
+            (.None, _) => out.push(before(major + 1, 0, 0)),
+            (.Some(minor), .None) => out.push(before(major, minor + 1, 0)),
+            (.Some(minor), .Some(patch)) => out.push(Comparator { op: .LessEqual, version: Version { major, minor, patch, pre: to.pre.clone() } }),
+        }
+    }
+    .Some(out)
+}
+
+/// What one word asks for. `*` asks for nothing.
+priv fn comparators(word: str) -> Option<Vec<Comparator>> {
+    if word.is_empty() { return .Some([]) }
+    if word.starts_with("^") { return .Some(caret(partial(word[1..word.len()])?)) }
+    if word.starts_with("~") {
+        let skip: u64 = if word.starts_with("~>") { 2 } else { 1 }
+        return .Some(tilde(partial(word[skip..word.len()])?))
+    }
+    let (op, skip): (Op, u64) = if word.starts_with(">=") { (.GreaterEqual, 2) } else if word.starts_with("<=") { (.LessEqual, 2) } else if word.starts_with(">") { (.Greater, 1) } else if word.starts_with("<") { (.Less, 1) } else { (.Equal, 0) }
+    let p = partial(word[skip..word.len()])?
+    let .Some(major) = p.major else {
+        // Nothing is over or under everything.
+        return .Some(if op == .Less || op == .Greater { [before(0, 0, 0)] } else { [] })
+    }
+    let .Some(minor) = p.minor else {
+        return .Some(match op {
+            .Less => [before(major, 0, 0)],
+            .LessEqual => [before(major + 1, 0, 0)],
+            .Equal => [at_least(major, 0, 0, ""), before(major + 1, 0, 0)],
+            .GreaterEqual => [at_least(major, 0, 0, "")],
+            .Greater => [at_least(major + 1, 0, 0, "")],
+        })
+    }
+    let .Some(patch) = p.patch else {
+        return .Some(match op {
+            .Less => [before(major, minor, 0)],
+            .LessEqual => [before(major, minor + 1, 0)],
+            .Equal => [at_least(major, minor, 0, ""), before(major, minor + 1, 0)],
+            .GreaterEqual => [at_least(major, minor, 0, "")],
+            .Greater => [at_least(major, minor + 1, 0, "")],
+        })
+    }
+    .Some([Comparator { op, version: Version { major, minor, patch, pre: p.pre.clone() } }])
+}
+
+/// The first number that is not 0 must stay.
+priv fn caret(p: Partial) -> Vec<Comparator> {
+    let .Some(major) = p.major else { return [] }
+    let .Some(minor) = p.minor else { return [at_least(major, 0, 0, ""), before(major + 1, 0, 0)] }
+    let next = if major > 0 { before(major + 1, 0, 0) } else if minor > 0 || p.patch is .None { before(0, minor + 1, 0) } else { before(0, 0, (p.patch ?? 0) + 1) }
+    let .Some(patch) = p.patch else { return [at_least(major, minor, 0, ""), next] }
+    [at_least(major, minor, patch, p.pre), next]
+}
+
+/// Only the last number can change.
+priv fn tilde(p: Partial) -> Vec<Comparator> {
+    let .Some(major) = p.major else { return [] }
+    let .Some(minor) = p.minor else { return [at_least(major, 0, 0, ""), before(major + 1, 0, 0)] }
+    let .Some(patch) = p.patch else { return [at_least(major, minor, 0, ""), before(major, minor + 1, 0)] }
+    [at_least(major, minor, patch, p.pre), before(major, minor + 1, 0)]
+}
+
+/// Whether the range has the version. A version such as 2.0.0-beta.2 needs a comparator that names
+/// another one before the same 2.0.0: nobody gets a beta without asking.
+pub fn Range.admits(range: Range, v: Version) -> bool {
+    for list in range.any_of {
+        let good = true
+        let asked = v.pre.is_empty()
+        for c in list {
+            let order = compare(v, c.version)
+            good = good && match c.op {
+                .Less => order == .Less,
+                .LessEqual => order != .Greater,
+                .Equal => order == .Equal,
+                .GreaterEqual => order != .Less,
+                .Greater => order == .Greater,
+            }
+            if !c.version.pre.is_empty() && c.version.major == v.major && c.version.minor == v.minor && c.version.patch == v.patch { asked = true }
+        }
+        if good && asked { return true }
+    }
+    false
+}
+
+priv fn one_space(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for b in std.bytes.of_str(text.trim()) {
+        if b == ' ' || b >= 9 && b <= 13 { gap = true; continue }
+        if gap { out.push_byte(' ') }
+        gap = false
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
