@@ -67,7 +67,7 @@ Proyecto de 613 paquetes ([bench/project](bench/project)), mediana de 15 instala
 
 - **Con caché** está la diferencia. Bun y pnpm también tienen un almacén global como el de pmblood, pero viene desactivado: `BUN_INSTALL_GLOBAL_STORE=1` con `--linker isolated`, y `enableGlobalVirtualStore`.
 - **Desde cero** manda la red: pmblood y Bun empatan, y pmblood gasta algo más de CPU.
-- **Sin lockfile** gana Bun: descarga mientras elige, y no espera 24 horas. Solo pasa la primera vez que instalas un proyecto que no tiene ninguno.
+- **Sin lockfile** gana Bun. Solo pasa la primera vez, en un proyecto que no tiene ninguno: después manda `pmblood.lock`.
 - **Con `--local`**, que Next 15 y React Native necesitan, pmblood va como Bun, no más rápido.
 - **Disco:** parte del ahorro viene de no instalar los binarios para musl, que no sirven en un sistema con glibc.
 

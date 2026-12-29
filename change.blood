@@ -108,8 +108,12 @@ priv fn choose(move request: pmblood.resolve.Request) -> pmblood.resolve.Answer
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
     fails { pmblood.Error, std.sys.IoError }
 {
+    let root = pmblood.install.store_root()?
+    // Keeps `pmblood prune` out.
+    let guard = pmblood.install.hold(root, .Shared)?
+    defer { let _ = try std.sys.Fs.close(move guard) }
     let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
-    let tmp = "${pmblood.install.store_root()?}/tmp-$pid-$seed"
+    let tmp = "$root/tmp-$pid-$seed"
     std.sys.Fs.make_dir_all(tmp)?
     defer { let _ = try std.sys.Fs.remove_tree(tmp) }
     pmblood.resolve.run(move request, tmp)?

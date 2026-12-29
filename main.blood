@@ -80,6 +80,7 @@ priv fn command(args: Vec<str>) -> u8
     }
     let .Some(given) = parse_args(args) else { return misused() }
     let count = given.names.len()
+    given.install.started = .Some(std.sys.Clock.now())
     let text = match name {
         "install" | "i" | "ci" => {
             if count > 1 { return misused() }

@@ -19,6 +19,8 @@ pub struct Options {
     pub import: bool = false
     /// The servers packages may come from.
     pub hosts: Vec<str>
+    /// When pmblood began, if it did something else before.
+    pub started: Option<u64> = .None
 }
 
 pub fn Options.standard() -> Options { Options { hosts: [pmblood.lock.NPM.clone()] } }
@@ -28,7 +30,7 @@ pub fn run(dir: str, options: Options) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, pmblood.posix.Posix }
     fails { pmblood.Error, std.sys.IoError }
 {
-    let started = std.sys.Clock.now()
+    let started = options.started ?? std.sys.Clock.now()
     let here = std.sys.Fs.resolve(dir)?
     let platform = host()?
     let root = store_root()?
