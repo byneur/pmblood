@@ -1,0 +1,307 @@
+/// `pmblood install`: lockfile, store, then `node_modules`.
+namespace pmblood.install
+
+/// Written inside every `node_modules` pmblood makes, holding the hash of the lockfile it came from.
+const MARK: str = ".pmblood"
+
+pub struct Options {
+    /// Install even when nothing changed, and over a `node_modules` pmblood did not make.
+    pub force: bool = false
+    /// Leave out what is only for development.
+    pub prod: bool = false
+    /// The servers packages may come from.
+    pub hosts: Vec<str>
+}
+
+pub fn Options.standard() -> Options { Options { hosts: [pmblood.lock.NPM.clone()] } }
+
+/// Installs `dir` and returns the summary to print.
+pub fn run(dir: str, options: Options) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, pmblood.posix.Posix }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let started = std.sys.Clock.now()
+    let source = read_lock(dir)?
+    let platform = host()?
+    let manifest = read_manifest(dir)?
+    let mark = fingerprint(source, manifest, platform, options.prod)
+    let target = "$dir/node_modules"
+    let previous = std.sys.Fs.read_text("$target/$MARK") ?? ""
+    if previous == mark && !options.force { return "Already up to date\n" }
+    if previous.is_empty() && !options.force && std.sys.Fs.exists(target)? {
+        fail pmblood.Error { message: "$target was not made by pmblood; delete it or run again with --force" }
+    }
+
+    let plan = pmblood.lock.parse(source, platform) catch {
+        pmblood.lock.Error { message } => fail pmblood.Error { message },
+    }
+    check(dir, plan, options.hosts)?
+    if options.prod { plan.packages.retain { p => !p.dev } }
+    let root = store_root()?
+    std.sys.Fs.make_dir_all(root)?
+    let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
+    let tmp = "$root/tmp-$pid-$seed"
+    std.sys.Fs.make_dir_all(tmp)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+    // Build next to the old folder and swap at the end, so a failure keeps the old one.
+    let staged = "$dir/.pmblood-$pid-$seed"
+    std.sys.Fs.make_dir_all("$staged/node_modules")?
+    defer { let _ = try std.sys.Fs.remove_tree(staged) }
+    sweep(root, "tmp-", tmp)
+    sweep(dir, ".pmblood-", staged)
+    let site = pmblood.store.Site { root, tmp: tmp.clone(), staged: staged.clone() }
+    let stored: Vec<pmblood.store.Job> = []
+    let absent: Vec<pmblood.store.Job> = []
+    let jobs = jobs_of(plan.packages)
+    for job in move jobs {
+        if pmblood.store.index_size(site.root, job.sha512) is .Some(size) {
+            job.size = size
+            stored.push(move job)
+        } else {
+            absent.push(move job)
+        }
+    }
+    // Largest first, so no thread is left alone with a large one at the end.
+    stored.sort_by { a, b => b.size.cmp(a.size) }
+    let downloads = absent.len()
+    if stored.len() > 0 {
+        first_error(std.tasks.par_map_dynamic(stored.view_of(), 1, { job => pmblood.store.install_stored(site, job) }))?
+    }
+    if downloads > 0 { fetch(site, move absent)? }
+    for link in plan.links { link_workspace(staged, link)? }
+    for package in plan.packages { link_bins(staged, package)? }
+    std.sys.write_text("$staged/node_modules/$MARK", mark)?
+    replace("$staged/node_modules", target, "$staged/old")?
+    summary(plan, downloads, std.sys.Clock.now() - started)
+}
+
+const HOUR_NS: i64 = 3_600_000_000_000
+
+/// Deletes what installs that were killed left in `dir`: folders called `prefix...` that are an hour
+/// older than `fresh`, which this install just made. Another install may be using a newer one.
+pub fn sweep(dir: str, prefix: str, fresh: str) needs { std.sys.Fs } {
+    let done: Option<()> = try {
+        let now = std.sys.Fs.stat(fresh)?.modified.ns
+        for entry in std.sys.Fs.list(dir)? {
+            if !entry.name.starts_with(prefix) || !(entry.kind is .Dir) { continue }
+            let path = "$dir/${entry.name}"
+            if now - std.sys.Fs.stat(path)?.modified.ns > HOUR_NS { std.sys.Fs.remove_tree(path)? }
+        }
+    }
+    // Only tidying up: an install does not fail because of it.
+    let _ = done
+}
+
+/// Moves `made` to `target`. What was there goes to `aside`, which is deleted later, but comes back
+/// if the move fails: a failed install must never cost anyone their old folder.
+pub fn replace(made: str, target: str, aside: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let had_one = std.sys.Fs.exists(target)?
+    if had_one { std.sys.Fs.rename(target, aside)? }
+    std.sys.Fs.rename(made, target) catch {
+        e => {
+            if had_one { std.sys.Fs.rename(aside, target)? }
+            fail e
+        },
+    }
+}
+
+/// Everything the lockfile must prove before anything is downloaded.
+priv fn check(dir: str, plan: pmblood.lock.Plan, hosts: Vec<str>)
+    needs { std.sys.Fs }
+    fails { pmblood.Error }
+{
+    pmblood.lock.check_sources(plan.packages, hosts) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
+    for project in plan.projects {
+        let place = if project.path.is_empty() { dir.clone() } else { "$dir/${project.path}" }
+        let manifest = read_manifest(place)?
+        pmblood.lock.check_in_sync(project, manifest) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
+    }
+}
+
+pub fn read_lock(dir: str) -> str needs { std.sys.Fs } fails { pmblood.Error } {
+    std.sys.Fs.read_text("$dir/package-lock.json") catch {
+        std.sys.IoError { .. } => fail pmblood.Error { message: "cannot read $dir/package-lock.json; create it with: pmblood lock" },
+        std.Malformed => fail pmblood.Error { message: "$dir/package-lock.json is not UTF-8" },
+    }
+}
+
+pub fn read_manifest(dir: str) -> str needs { std.sys.Fs } fails { pmblood.Error } {
+    std.sys.Fs.read_text("$dir/package.json") catch { _ => fail pmblood.Error { message: "cannot read $dir/package.json" } }
+}
+
+/// Changes when anything that decides the result does.
+priv fn fingerprint(source: str, manifest: str, platform: pmblood.lock.Platform, prod: bool) -> str {
+    let sha = std.crypto.Sha512.new()
+    sha.update(std.bytes.of_str(source).view_of())
+    sha.update(b"\0")
+    sha.update(std.bytes.of_str(manifest).view_of())
+    let digest: Vec<u8> = []
+    for b in sha.finish() { digest.push(b) }
+    let kind = if prod { "prod" } else { "all" }
+    "2 $kind ${platform.os} ${platform.cpu} ${platform.libc} ${std.text.to_hex(digest)}\n"
+}
+
+pub fn host() -> pmblood.lock.Platform needs { std.sys.Fs, std.sys.Env } fails { pmblood.Error, std.sys.IoError } {
+    let cpu = match std.os.host_arch() {
+        .Some(.X86_64) => "x64",
+        .Some(.Aarch64) => "arm64",
+        _ => fail pmblood.Error { message: "pmblood does not support this CPU yet" },
+    }
+    match std.os.target() {
+        .Linux => {
+            let loader = if cpu == "x64" { "/lib/ld-musl-x86_64.so.1" } else { "/lib/ld-musl-aarch64.so.1" }
+            let libc = if std.sys.Fs.exists(loader)? { "musl" } else { "glibc" }
+            pmblood.lock.Platform { os: "linux", cpu, libc }
+        },
+        .MacOs => pmblood.lock.Platform { os: "darwin", cpu, libc: "" },
+        _ => fail pmblood.Error { message: "pmblood does not support this system yet" },
+    }
+}
+
+pub fn store_root() -> str needs { std.sys.Env } fails { pmblood.Error } {
+    if std.sys.Env.var("PMBLOOD_STORE") is .Some(path) && path.starts_with("/") { return path }
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail pmblood.Error { message: "HOME is not set; set PMBLOOD_STORE to an absolute path" }
+    }
+    "$home/.pmblood/store"
+}
+
+/// One job per tarball, even when a package is installed in several places.
+pub fn jobs_of(packages: Vec<pmblood.lock.Package>) -> Vec<pmblood.store.Job> {
+    let seen: Map<str, u64> = Map.new()
+    let out: Vec<pmblood.store.Job> = []
+    for p in packages {
+        if seen.lookup(p.sha512) is .Some(n) {
+            out[n].places.push(p.path.clone())
+            continue
+        }
+        seen.insert(p.sha512.clone(), out.len())
+        let executables: Vec<str> = []
+        for bin in p.bins { executables.push(bin.target.clone()) }
+        out.push(pmblood.store.Job {
+            label: pmblood.lock.package_name(p.path),
+            url: p.url.clone(),
+            sha512: p.sha512.clone(),
+            executables: move executables,
+            native: p.native,
+            direct: p.direct,
+            places: [p.path.clone()],
+            arrived: std.sync.Atomic.new(0),
+            claimed: std.sync.Atomic.new(0),
+        })
+    }
+    out
+}
+
+priv fn first_error(messages: Vec<str>) fails { pmblood.Error } {
+    for message in messages {
+        if !message.is_empty() { fail pmblood.Error { message: message.clone() } }
+    }
+}
+
+/// How many packages may go first, on a connection of their own.
+const FIRST: u64 = 48
+
+/// Downloads, unpacks and installs, all at the same time.
+priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, pmblood.posix.Posix }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    // The lockfile has no sizes, so guess: compiled programs and what the project asks for are the
+    // large ones. In a project with 613 tarballs, 23 of them had 88% of the bytes.
+    let ordered: Vec<pmblood.store.Job> = []
+    let others: Vec<pmblood.store.Job> = []
+    for job in move jobs {
+        if (job.native || job.direct) && ordered.len() < FIRST { ordered.push(move job) } else { others.push(move job) }
+    }
+    let large = pmblood.store.Range { from: 0, to: ordered.len() }
+    ordered.append_move(move others)
+    let small = pmblood.store.Range { from: large.to, to: ordered.len() }
+    let workers: Vec<u64> = []
+    for i in 0..std.tasks.Tasks.width() { workers.push(i) }
+
+    let ready: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let (download, outcomes) = scope {
+        let feeder = fork {
+            let (one, two) = all {
+                pmblood.store.download(site.tmp, ordered, large, ready),
+                pmblood.store.download(site.tmp, ordered, small, ready),
+            }
+            std.sync.Channel.close(ready)
+            if one.is_empty() { two } else { one }
+        }
+        let outcomes = std.tasks.par_map_dynamic(workers.view_of(), 1, { i =>
+            let role: pmblood.store.Role = if i == 0 { .Finished } else if i <= 2 { .Large } else { .Any }
+            pmblood.store.install_ready(site, ordered, large, role, ready)
+        })
+        (feeder.join_ok(), move outcomes)
+    }
+    std.sync.Channel.release(move ready)
+    first_error([move download])?
+    let again: Set<u64> = Set.new()
+    for outcome in outcomes {
+        if !outcome.problem.is_empty() { fail pmblood.Error { message: outcome.problem.clone() } }
+        for n in outcome.again { let _ = again.insert(n) }
+    }
+    if again.is_empty() { return }
+
+    // Once more, plainly: no head starts.
+    let retry: Vec<pmblood.store.Job> = []
+    let n: u64 = 0
+    for job in move ordered {
+        if again.contains(n) {
+            job.native = false
+            job.direct = false
+            job.arrived = std.sync.Atomic.new(0)
+            job.claimed = std.sync.Atomic.new(0)
+            retry.push(move job)
+        }
+        n += 1
+    }
+    let tmp = "${site.tmp}/again"
+    std.sys.Fs.make_dir_all(tmp)?
+    fetch(pmblood.store.Site { root: site.root.clone(), tmp, staged: site.staged.clone() }, move retry)?
+}
+
+/// `../` once for each folder in `path`.
+pub fn climb(path: str) -> str {
+    let out = ""
+    for _ in 1..path.split("/").len() { out.push("../") }
+    out
+}
+
+priv fn link_workspace(staged: str, link: pmblood.lock.Link) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "$staged/${link.path}"
+    std.sys.Fs.make_dir_all(std.path.parent(place) ?? staged)?
+    std.sys.Fs.symlink("${climb(link.path)}${link.target}", place)?
+}
+
+/// Links each command into the `.bin` next to the package.
+priv fn link_bins(staged: str, package: pmblood.lock.Package) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if package.bins.is_empty() { return }
+    let name = pmblood.lock.package_name(package.path)
+    let parent = package.path[0..package.path.len() - name.len()]
+    let dir = "$staged/$parent.bin"
+    std.sys.Fs.make_dir_all(dir)?
+    for bin in package.bins {
+        std.sys.Fs.symlink("../$name/${bin.target}", "$dir/${bin.name}") catch {
+            // Two packages offer the same command: the first one keeps it.
+            std.sys.IoError { kind: .Exists, .. } => (),
+            e => fail e,
+        }
+    }
+}
+
+priv fn summary(plan: pmblood.lock.Plan, downloaded: u64, elapsed_ns: u64) -> str {
+    let out = "Installed ${pmblood.lock.count(plan.packages.len(), "package", "packages")} ($downloaded downloaded) in ${elapsed_ns / 1_000_000} ms\n"
+    if plan.skipped > 0 { out.push("Skipped ${pmblood.lock.count(plan.skipped, "optional package", "optional packages")} for other platforms\n") }
+    let scripts: Vec<str> = []
+    for p in plan.packages {
+        if p.has_scripts { scripts.push(pmblood.lock.package_name(p.path)) }
+    }
+    if scripts.len() > 0 {
+        out.push("Install scripts were not run for: ${std.text.join(scripts, ", ")}\nIf you trust one and it does not work without its script, run: npm rebuild NAME\n")
+    }
+    out
+}

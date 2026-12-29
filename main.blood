@@ -1,0 +1,168 @@
+/// pmblood: installs what npm's lockfile says, fast and without running anyone's code.
+namespace pmblood
+
+/// Why a command stopped, in words for the user.
+pub struct Error {
+    pub message: str
+}
+
+const VERSION: str = "0.1.0"
+const USAGE: str = r#"usage: pmblood COMMAND
+
+  install [DIR]           install what package-lock.json says (or: i, ci)
+    --prod                leave out what is only for development
+    --force               install again, even over a node_modules pmblood did not make
+    --allow-host HOST     also download from HOST; only registry.npmjs.org by default
+  lock                    write package-lock.json from package.json
+  add PACKAGE... [-D]     add packages (-D: only for development) and install
+  remove PACKAGE...       remove packages and install
+  update [PACKAGE...]     move to newer versions that package.json accepts and install
+    --now                 for these four: accept versions published in the last 24 hours
+  run [SCRIPT [ARG...]]   run a script from package.json, or list them
+  exec COMMAND [ARG...]   run a command from node_modules/.bin
+  audit [--prod]          list known vulnerabilities; exits with 1 if there are any
+  verify                  find stored packages that changed since they were checked, and drop them
+  prune                   delete stored packages that no project uses
+
+lock, add, remove and update need npm, which chooses the versions.
+"#
+
+/// The arguments after the command.
+priv struct Args {
+    names: Vec<str>
+    install: pmblood.install.Options
+    dev: bool = false
+    now: bool = false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.tasks.PoolTasks, pmblood.posix.Posix } {
+        try { command(std.os.args())? } catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("pmblood: $message")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("pmblood: ${std.sys.IoError { path, kind }}")
+                1
+            },
+        }
+    }
+}
+
+/// Runs one command and returns the exit code: 0 done, 1 failed or found something, 2 misused.
+priv fn command(args: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+        std.tasks.Tasks, pmblood.posix.Posix,
+    }
+    fails { Error, std.sys.IoError }
+{
+    if args.is_empty() { return misused() }
+    let name: str = args[0].clone()
+    // What follows a script or a command belongs to it.
+    if name == "exec" {
+        if args.len() < 2 { return misused() }
+        pmblood.run.exec(args[1..args.len()].to_vec())?
+        return 1
+    }
+    if name == "run" {
+        if args.len() < 2 {
+            std.sys.Stdio.write_out(pmblood.run.list(".")?)?
+            return 0
+        }
+        let from: u64 = if args.len() > 2 && args[2] == "--" { 3 } else { 2 }
+        pmblood.run.script(".", args[1], args[from..args.len()].to_vec())?
+        return 1
+    }
+    let .Some(given) = parse_args(args) else { return misused() }
+    let count = given.names.len()
+    let text = match name {
+        "install" | "i" | "ci" => {
+            if count > 1 { return misused() }
+            let dir: str = if count == 1 { given.names[0].clone() } else { "." }
+            pmblood.install.run(dir, given.install)?
+        },
+        "lock" => {
+            if count > 0 { return misused() }
+            pmblood.run.npm(".", ["install"], given.now)?
+            "package-lock.json is up to date\n"
+        },
+        "add" => {
+            if count == 0 { return misused() }
+            change(if given.dev { "install --save-dev" } else { "install" }, given)?
+        },
+        "remove" => {
+            if count == 0 { return misused() }
+            change("uninstall", given)?
+        },
+        "update" => change("update", given)?,
+        "audit" => {
+            let report = pmblood.audit.run(".", given.install.prod)?
+            std.sys.Stdio.write_out(report.text)?
+            return if report.found > 0 { 1 } else { 0 }
+        },
+        "verify" => {
+            let (text, dropped) = pmblood.upkeep.verify(pmblood.install.store_root()?)?
+            std.sys.Stdio.write_out(text)?
+            return if dropped > 0 { 1 } else { 0 }
+        },
+        "prune" => pmblood.upkeep.prune(pmblood.install.store_root()?)?,
+        "--version" | "-v" => "pmblood ${VERSION}\n",
+        "help" | "--help" | "-h" => USAGE.clone(),
+        _ => return misused(),
+    }
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+priv fn misused() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+/// Nothing if there is an option pmblood does not know, so nothing reaches npm by accident.
+priv fn parse_args(args: Vec<str>) -> Option<Args> {
+    let out = Args { names: [], install: pmblood.install.Options.standard() }
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--force" => out.install.force = true,
+            "--prod" => out.install.prod = true,
+            "-D" | "--save-dev" => out.dev = true,
+            "--now" => out.now = true,
+            "--allow-host" => {
+                i += 1
+                if i >= args.len() { return .None }
+                out.install.hosts.push(args[i].clone())
+            },
+            other => {
+                if other.starts_with("-") { return .None }
+                out.names.push(other.clone())
+            },
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Lets npm change package.json and the lockfile, then installs. If pmblood cannot install the
+/// result, both files go back to what they were.
+priv fn change(npm: str, given: Args) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, pmblood.posix.Posix }
+    fails { Error, std.sys.IoError }
+{
+    let manifest = pmblood.install.read_manifest(".")?
+    let lock: Option<str> = try std.sys.Fs.read_text("package-lock.json")
+    let args: Vec<str> = []
+    for word in npm.split(" ") { args.push(word.clone()) }
+    for name in given.names { args.push(name.clone()) }
+    pmblood.run.npm(".", args, given.now)?
+    pmblood.install.run(".", given.install) catch {
+        e => {
+            std.sys.write_text("package.json", manifest)?
+            if lock is .Some(old) { std.sys.write_text("package-lock.json", old)? } else { std.sys.Fs.remove("package-lock.json")? }
+            fail e
+        },
+    }
+}

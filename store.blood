@@ -1,0 +1,478 @@
+/// The global store: every package version unpacked once, named by the SHA-512 of its tarball.
+/// Next to each package is an index of its folders and files, so installing never lists a folder.
+namespace pmblood.store
+
+/// One package version: a tarball to fetch, check and unpack, and the places to install it.
+pub struct Job {
+    pub label: str
+    pub url: str
+    pub sha512: str
+    /// Files to mark executable, whatever the tarball says.
+    pub executables: Vec<str>
+    pub native: bool
+    pub direct: bool
+    /// Paths such as `node_modules/a`. One version can be in several.
+    pub places: Vec<str>
+    /// The size of its index, once it is in the store: how much work it is to install.
+    pub size: u64 = 0
+    /// 1 once curl has written the whole tarball.
+    pub arrived: std.sync.Atomic<u32>
+    /// 1 once a thread has started unpacking it.
+    pub claimed: std.sync.Atomic<u32>
+}
+
+/// The folders one install works in.
+pub struct Site {
+    /// The store.
+    pub root: str
+    /// For downloads and half-made packages; on the same disk as the store.
+    pub tmp: str
+    /// Where the new `node_modules` is being built.
+    pub staged: str
+}
+
+/// What one thread leaves behind: the first problem, or "", and the jobs to try again.
+pub struct Outcome {
+    pub problem: str = ""
+    pub again: Vec<u64>
+}
+
+/// A tarball may unpack to at most this many bytes.
+const MAX_UNPACKED: u64 = 2_147_483_648
+/// How much is read, and how much is unpacked, at a time. This bounds memory whatever the package.
+const READ_SIZE: u64 = 65_536
+const UNPACK_SIZE: u64 = 131_072
+/// How many decompressed pieces may wait to be written: 2 MiB for each large package.
+const QUEUE: u64 = 16
+/// The same number on Linux and macOS.
+const EMLINK: i32 = 31
+
+pub fn entry_path(root: str, sha512: str) -> str { "$root/v2/${sha512[0..2]}/$sha512" }
+
+pub fn index_path(root: str, sha512: str) -> str { "$root/v2/${sha512[0..2]}/$sha512.index" }
+
+/// The size of a package's index, or nothing if the store does not have the package. The index is
+/// written last, so it proves the rest.
+pub fn index_size(root: str, sha512: str) -> Option<u64> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(index_path(root, sha512))
+    if stat is .Some(st) { .Some(st.len) } else { .None }
+}
+
+/// A run of consecutive jobs.
+@derive(Copy)
+pub struct Range {
+    pub from: u64
+    pub to: u64
+}
+
+/// curl's config for one parallel run. `pmblood.lock.is_safe_url` has checked the URLs.
+pub fn curl_config(tmp: str, jobs: Vec<Job>, range: Range) -> str {
+    let out = ""
+    for i in range.from..range.to { out.push("url = \"${jobs[i].url}\"\noutput = \"$tmp/$i.tgz\"\n") }
+    out
+}
+
+/// curl does the TLS because Blood's own is unaudited. It ignores ~/.curlrc, speaks only https, even
+/// after a redirect, and gives up on a tarball over 1 GiB or one that stops for a minute.
+pub const CURL: [str; 20] = [
+    "--disable", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--http2",
+    "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--max-filesize", "1073741824",
+    "--speed-limit", "1", "--speed-time", "60", "--connect-timeout",
+]
+
+/// Downloads some jobs with one curl process, over one HTTP/2 connection when the registry has
+/// it, and sends the number of each to `ready` as it arrives. Returns what went wrong, or "".
+/// curl reports each tarball on a line `done EXITCODE NUMBER`.
+pub fn download(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if range.from >= range.to { return "" }
+    try { run_curl(tmp, jobs, range, ready)? } catch {
+        std.sys.IoError { path, kind } => "could not run curl, which pmblood needs to download packages ($path: $kind)",
+    }
+}
+
+priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = "$tmp/curl-${range.from}.conf"
+    std.sys.write_text(config, curl_config(tmp, jobs, range))?
+    let cmd = std.sys.command("curl")
+    for arg in CURL { cmd.args.push(arg.clone()) }
+    for arg in ["30", "--retry", "3", "--parallel", "--parallel-max", "128", "--write-out", "%{stderr}done %{exitcode} %{urlnum}\n", "--config"] {
+        cmd.args.push(arg.clone())
+    }
+    cmd.args.push(config.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    let pending = std.bytes.Bytes.new()
+    let problems = ""
+    let outcome = try {
+        while child.read_stderr_some(mut pending)? > 0 {
+            let text = pending.to_str() ?? ""
+            let end: u64 = 0
+            for line in text.split("\n") {
+                if end + line.len() >= text.len() { break }
+                end += line.len() + 1
+                if !line.starts_with("done ") {
+                    problems.push("$line\n")
+                    continue
+                }
+                let report: str = line[5..line.len()]
+                let found: Option<u64> = try std.text.find(report, " ")
+                let .Some(space) = found else { continue }
+                let number: Option<u64> = try std.num.parse_u64(report[space + 1..report.len()])
+                let .Some(n) = number else { continue }
+                if range.from + n >= range.to { continue }
+                if report[0..space] == "0" {
+                    mark_arrived(jobs[range.from + n])
+                    let _ = ready.send(range.from + n)
+                } else {
+                    problems.push("could not download ${jobs[range.from + n].label}\n")
+                }
+            }
+            let rest: str = text[end..text.len()].clone()
+            pending.clear()
+            pending.push_str(rest)
+        }
+    }
+    let status = std.sys.IoChild.wait(move child)?
+    outcome?
+    if status is .Code(0) { "" } else { problems.trim().clone() }
+}
+
+/// Only follow a download this far along: a smaller one ends before it is worth it.
+const FOLLOW_SIZE: u64 = 1_048_576
+/// How often to look for a partial download, because looking costs a `stat` for each tarball.
+const LOOK_NS: u64 = 5_000_000
+
+/// What a thread does first.
+@derive(Copy)
+pub enum Role {
+    /// Only finished tarballs, so those always have a thread.
+    Finished
+    /// Finished tarballs, then large partial ones.
+    Any
+    /// Large partial tarballs, then finished ones. One package of 20 MB takes a thread longer than
+    /// hundreds of small ones take the others, so it must start early.
+    Large
+}
+
+/// Installs tarballs as they arrive until the download ends. The jobs in `large` may be big.
+pub fn install_ready(site: Site, jobs: Vec<Job>, large: Range, role: Role, ready: std.sync.Channel<u64>) -> Outcome
+    needs { std.sys.Fs, std.tasks.Tasks, pmblood.posix.Posix }
+{
+    let out = Outcome { again: [] }
+    let looked: u64 = 0
+    loop {
+        if role is .Large && out.problem.is_empty() && std.perf.now_ns() - looked >= LOOK_NS {
+            looked = std.perf.now_ns()
+            if largest_partial(site, jobs, large) is .Some(n) {
+                follow(site, n, jobs[n], ready, mut out)
+                looked = 0
+                continue
+            }
+        }
+        match ready.recv_timeout(LOOK_NS) {
+            .Ok(n) => {
+                if !claim(jobs[n]) || !out.problem.is_empty() { continue }
+                out.problem = try { add(site, n, jobs[n], false, ready)?; "" } catch {
+                    pmblood.Error { message } => explain(jobs[n], pmblood.Error { message }),
+                    std.sys.IoError { path, kind } => explain(jobs[n], pmblood.Error { message: "$path: $kind" }),
+                    std.os.Errno { code } => explain(jobs[n], pmblood.Error { message: "cannot write its files (error $code)" }),
+                }
+            },
+            .Err(.Timeout) => {
+                if !(role is .Any) || !out.problem.is_empty() { continue }
+                if largest_partial(site, jobs, large) is .Some(n) { follow(site, n, jobs[n], ready, mut out) }
+            },
+            .Err(.Closed) => break,
+        }
+    }
+    out
+}
+
+/// Installs a tarball while curl is still writing it. curl starts a file over when it retries, which
+/// breaks a follower, so a failure here only means trying again later.
+priv fn follow(site: Site, n: u64, job: Job, ready: std.sync.Channel<u64>, mut out: Outcome)
+    needs { std.sys.Fs, std.tasks.Tasks, pmblood.posix.Posix }
+{
+    if !claim(job) { return }
+    let added: Option<()> = try add(site, n, job, true, ready)
+    if added is .None { out.again.push(n) }
+}
+
+/// True for exactly one caller.
+priv fn claim(job: Job) -> bool { job.claimed.fetch_add(1, .AcqRel) == 0 }
+
+priv fn mark_arrived(job: Job) { job.arrived.store(1, .Release) }
+
+/// Whether the tarball may still be on its way with nobody unpacking it.
+priv fn is_partial(job: Job) -> bool { job.claimed.load(.Relaxed) == 0 && job.arrived.load(.Relaxed) == 0 }
+
+priv fn largest_partial(site: Site, jobs: Vec<Job>, range: Range) -> Option<u64> needs { std.sys.Fs } {
+    let best: Option<u64> = .None
+    let most = FOLLOW_SIZE
+    for n in range.from..range.to {
+        if !is_partial(jobs[n]) { continue }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat("${site.tmp}/$n.tgz")
+        if stat is .Some(st) && st.len >= most {
+            most = st.len
+            best = .Some(n)
+        }
+    }
+    best
+}
+
+/// Unpacks a tarball that curl has written, or is still writing, and installs it.
+priv fn add(site: Site, n: u64, job: Job, split: bool, ready: std.sync.Channel<u64>)
+    needs { std.sys.Fs, std.tasks.Tasks, pmblood.posix.Posix }
+    fails { pmblood.Error, std.sys.IoError, std.os.Errno }
+{
+    let archive = "${site.tmp}/$n.tgz"
+    let input = pmblood.posix.open_read(pmblood.posix.c_path(archive).view_of())?
+    defer pmblood.posix.close(input)
+    let index = unpack(job, "${site.tmp}/$n", split) { mut into =>
+        loop {
+            // Look before reading: whatever is there once the tarball has arrived is all of it.
+            let complete = job.arrived.load(.Acquire) == 1
+            let got: Option<u64> = try pmblood.posix.read(input, mut into, READ_SIZE)
+            if complete || got != .Some(0) { break got }
+            // The download ended without this tarball.
+            if ready.is_closed() && job.arrived.load(.Acquire) == 0 { break .None }
+            std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => break .None }
+        }
+    }?
+    std.sys.Fs.remove(archive)?
+    finish(site, n, job, index)?
+}
+
+/// Moves an unpacked package into the store with one rename, then its index, so an interrupted
+/// install never leaves half a package behind. Then installs it.
+priv fn finish(site: Site, n: u64, job: Job, index: std.bytes.Bytes)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let root = site.root.clone()
+    let tmp = site.tmp.clone()
+    let place = entry_path(root, job.sha512)
+    std.sys.Fs.make_dir_all(std.path.parent(place) ?? root)?
+    std.sys.Fs.rename("$tmp/$n", place) catch {
+        // Another pmblood added the same package first; its copy passed the same check.
+        e => if !std.sys.Fs.exists(place)? { fail e },
+    }
+    let fd = pmblood.posix.create(std.os.AT_FDCWD, pmblood.posix.c_path("$tmp/$n.index").view_of(), 0o644)?
+    let written = try pmblood.posix.write_all(fd, index.view_of())
+    pmblood.posix.close(fd)
+    written?
+    std.sys.Fs.rename("$tmp/$n.index", index_path(root, job.sha512))?
+    for place in job.places { link_package(site, job.sha512, index.view_of(), place)? }
+}
+
+/// Installs a package the store already has. Returns what went wrong, or "".
+pub fn install_stored(site: Site, job: Job) -> str needs { std.sys.Fs, pmblood.posix.Posix } {
+    try {
+        let index = std.sys.Fs.read(index_path(site.root, job.sha512))?
+        for place in job.places { link_package(site, job.sha512, index.view_of(), place)? }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => explain(job, pmblood.Error { message: "$path: $kind" }),
+        std.os.Errno { code } => explain(job, pmblood.Error { message: "cannot link its files (error $code)" }),
+    }
+}
+
+priv fn explain(job: Job, move e: pmblood.Error) -> str { "${job.label}: ${e.message}" }
+
+/// npm drops the first folder of every path, which is usually `package/`.
+pub fn strip_root(path: str) -> str {
+    let at = path.find("/") ?? path.len()
+    if at + 1 >= path.len() { "" } else { path[at + 1..path.len()].clone() }
+}
+
+/// What `unpack` is writing.
+priv struct Output {
+    dir: i32
+    /// The open file, or -1 between files and while skipping an entry.
+    file: i32 = -1
+    made: Set<str>
+    /// Index records: `d` or `f`, the path, then a NUL. Folders come before what is in them.
+    dirs: std.bytes.Bytes
+    files: std.bytes.Bytes
+}
+
+priv fn damaged() -> pmblood.Error { pmblood.Error { message: "the download is damaged or has an unsafe path" } }
+
+/// Hashes and decompresses a tarball in small steps and returns its SHA-512. `next` adds the next
+/// bytes of the tarball and answers how many, 0 at the end, or nothing if it cannot; `emit` takes
+/// what comes out.
+priv fn inflate(
+    next: (mut std.bytes.Bytes) -> Option<u64> from { next },
+    emit: (mut Vec<u8>) -> () from { emit } fails E,
+) -> str fails { pmblood.Error, E } {
+    let sha = std.crypto.Sha512.new()
+    let gzip = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_UNPACKED })
+    let packed = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let plain = Vec.with_capacity<u8>(UNPACK_SIZE)
+    loop {
+        packed.clear()
+        let .Some(got) = next(mut packed) else { fail damaged() }
+        if got == 0 { break }
+        let chunk: [u8] = packed.view_of()
+        sha.update(chunk)
+        let (_, first) = gzip.push_bounded(chunk, UNPACK_SIZE, mut plain) catch { _ => fail damaged() }
+        let made: u64 = first
+        while made > 0 {
+            emit(mut plain)?
+            let (_, more) = gzip.push_bounded(b"", UNPACK_SIZE, mut plain) catch { _ => fail damaged() }
+            made = more
+        }
+    }
+    while !gzip.is_finished() {
+        let _ = gzip.finish_bounded(UNPACK_SIZE, mut plain) catch { _ => fail damaged() }
+        emit(mut plain)?
+    }
+    let digest: Vec<u8> = []
+    for b in sha.finish() { digest.push(b) }
+    std.text.to_hex(digest)
+}
+
+/// Unpacks a tarball into the new folder `staged` and returns the index. See `inflate` for `next`.
+/// With `split`, one thread decompresses while this one writes files, which is worth it for a
+/// large package.
+priv fn unpack(job: Job, staged: str, split: bool, next: (mut std.bytes.Bytes) -> Option<u64> from { next }) -> std.bytes.Bytes
+    needs { std.tasks.Tasks, pmblood.posix.Posix }
+    fails { pmblood.Error, std.os.Errno }
+{
+    let c_staged = pmblood.posix.c_path(staged)
+    pmblood.posix.make_dir(std.os.AT_FDCWD, c_staged.view_of())?
+    let dir = pmblood.posix.open_dir(c_staged.view_of())?
+    defer pmblood.posix.close(dir)
+
+    let options = tar.Options.standard()
+    // Linux keeps `A` and `a` apart, and some npm packages rely on it.
+    options.fold_ascii_case = !(std.os.target() is .Linux)
+    let reader = tar.Reader.with_options(options)
+    let out = Output { dir, made: Set.new(), dirs: std.bytes.Bytes.new(), files: std.bytes.Bytes.new() }
+    let sha512 = if split {
+        let chunks: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(QUEUE)
+        let (digest, written) = scope {
+            let inflating = fork {
+                let digest: Option<str> = try inflate(next) { mut plain =>
+                    let full = std.mem.replace(mut plain, Vec.with_capacity<u8>(UNPACK_SIZE))
+                    if chunks.send(move full) is .Err(_) { fail damaged() }
+                }
+                std.sync.Channel.close(chunks)
+                digest
+            }
+            let written: Option<()> = try write_queued(job, chunks, mut reader, mut out)
+            // Wakes the other thread if this one gave up.
+            std.sync.Channel.close(chunks)
+            (inflating.join_ok(), written)
+        }
+        std.sync.Channel.release(move chunks)
+        if written is .None { fail damaged() }
+        digest ?? ""
+    } else {
+        inflate(next) { mut plain => write_entries(job, mut reader, mut plain, mut out)? }?
+    }
+    reader.expect_end() catch { _ => fail damaged() }
+    if sha512 != job.sha512 {
+        fail pmblood.Error { message: "the download does not match the integrity in package-lock.json" }
+    }
+    if out.files.is_empty() { fail pmblood.Error { message: "the tarball has no files" } }
+    let index = std.bytes.Bytes.with_capacity(out.dirs.len() + out.files.len())
+    index.push_bytes(out.dirs.view_of())
+    index.push_bytes(out.files.view_of())
+    index
+}
+
+priv fn write_queued(job: Job, chunks: std.sync.Channel<Vec<u8>>, mut reader: tar.Reader, mut out: Output)
+    needs { pmblood.posix.Posix }
+    fails { pmblood.Error, std.os.Errno }
+{
+    loop {
+        let plain = chunks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        write_entries(job, mut reader, mut plain, mut out)?
+    }
+}
+
+priv fn write_entries(job: Job, mut reader: tar.Reader, mut plain: Vec<u8>, mut out: Output)
+    needs { pmblood.posix.Posix }
+    fails { pmblood.Error, std.os.Errno }
+{
+    reader.push(plain.view_of())
+    plain.clear()
+    loop {
+        match reader.next() catch { _ => fail damaged() } {
+            .Entry(h) => if h.kind is .Regular { open_entry(job, h, mut out)? },
+            .Data { at, len } => if out.file >= 0 { pmblood.posix.write_all(out.file, reader.buffer()[at..at + len])? },
+            .EntryEnd => if out.file >= 0 {
+                pmblood.posix.close(out.file)
+                out.file = -1
+            },
+            .NeedMore | .End => break,
+        }
+    }
+}
+
+priv fn open_entry(job: Job, h: tar.Header, mut out: Output) needs { pmblood.posix.Posix } fails { pmblood.Error, std.os.Errno } {
+    let path = strip_root(h.path)
+    if path.is_empty() { return }
+    if !pmblood.lock.is_safe_path(path) { fail damaged() }
+    // Create each parent folder the first time it appears.
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let parent: str = path[0..i].clone()
+        if out.made.contains(parent) { continue }
+        pmblood.posix.make_dir(out.dir, pmblood.posix.c_path(parent).view_of())?
+        out.dirs.push_byte('d')
+        out.dirs.push_str(parent)
+        out.dirs.push_byte(0)
+        let _ = out.made.insert(move parent)
+    }
+    let mode: u32 = if h.mode & 0o111 != 0 || job.executables.contains(path) { 0o755 } else { 0o644 }
+    out.file = pmblood.posix.create(out.dir, pmblood.posix.c_path(path).view_of(), mode)?
+    // A path may repeat in a tarball; the last one wins and the index names it once.
+    if out.made.insert("$path/") {
+        out.files.push_byte('f')
+        out.files.push_str(path)
+        out.files.push_byte(0)
+    }
+}
+
+/// Recreates a package at `path`: makes its folders and hard-links its files, which take no space.
+priv fn link_package(site: Site, sha512: str, bytes: [u8], path: str)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let to = "${site.staged}/$path"
+    let place = pmblood.posix.c_path(to)
+    pmblood.posix.make_dir(std.os.AT_FDCWD, place.view_of()) catch {
+        // A scope folder, or a parent package that another thread has not reached yet.
+        _ => std.sys.Fs.make_dir_all(to)?,
+    }
+    let from_dir = pmblood.posix.open_dir(pmblood.posix.c_path(entry_path(site.root, sha512)).view_of())?
+    defer pmblood.posix.close(from_dir)
+    let to_dir = pmblood.posix.open_dir(place.view_of())?
+    defer pmblood.posix.close(to_dir)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 { continue }
+        let name: [u8] = bytes[start + 1..i + 1]
+        if bytes[start] == 'd' {
+            pmblood.posix.make_dir(to_dir, name)?
+        } else {
+            pmblood.posix.link(from_dir, to_dir, name) catch {
+                e => if e.code == std.os.EXDEV || e.code == EMLINK {
+                    copy(site.root, sha512, to, name)?
+                } else { fail e },
+            }
+        }
+        start = i + 1
+    }
+}
+
+/// For a store on another disk, or a file with as many links as the disk allows.
+@cold
+priv fn copy(root: str, sha512: str, to: str, path: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.text.from_utf8_slice(path[0..path.len() - 1]) ?? ""
+    let _ = std.sys.Fs.copy_file_with("${entry_path(root, sha512)}/$name", "$to/$name", std.sys.CopyOptions {})?
+}

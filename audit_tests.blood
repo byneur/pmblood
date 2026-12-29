@@ -1,0 +1,21 @@
+namespace pmblood.audit
+
+priv fn ours() -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    out.insert("a", ["1.0.0", "2.0.0"])
+    out.insert("@s/b", ["3.0.0"])
+    out
+}
+
+test "the question lists every version" {
+    assert question(["a", "@s/b"], ours()) == "{\"a\":[\"1.0.0\",\"2.0.0\"],\"@s/b\":[\"3.0.0\"]}"
+    assert question([], Map.new()) == "{}"
+}
+
+test "advisories are counted and cannot send commands to the terminal" {
+    let doc = std.json.Value.parse("{\"a\":[{\"severity\":\"high\",\"title\":\"bad\\u001b[2J\",\"url\":\"https://x\"}],\"unknown\":[{}]}")?
+    let report = read(doc, ours())
+    assert report.found == 1
+    assert report.text.starts_with("high: a 1.0.0, 2.0.0: bad?[2J\n    https://x\n")
+    assert read(std.json.Value.parse("{}")?, ours()).found == 0
+}

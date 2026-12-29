@@ -1,0 +1,73 @@
+/// Hostile tarballs, unpacked for real into a temporary folder. The bytes were made with Python's
+/// `tarfile` and gzip.
+namespace pmblood.store
+
+/// SHA-512 555ac2fe76d930ac...
+const GOOD: str = "1f8b08000000000002ffedd4410ac2400c05d0398a27b055dab9cf5444b4424babf737880b71230875d3f7b248c826ab9fb11cfa723a56657b99d342ea909be6d9c3670ffbb739f6bba89c3675fa83fb7c2b539c4feb34f489151b5ff9bf9ebbaa5be807fc90ffdcb6f22fff00000000000000007cf3007f310d1c00280000"
+/// SHA-512 f0869f06186053fc...
+const PARENT: str = "1f8b08000000000002ffedd3410e82301040d1398a2728ad34bdcfa8c4484920163dbfa36141d88321fcd72633e9a6ab3fe835ebbda9d4b54556e24d8af137cd729af36cb7f76027c9c9cb065e65d4a77d2fc7d467c1810d53ffce7d6ff37e74ffe8bf5ef69f62a0ff2d5cf446040000000000000000000000003bf601fb0a88fb00280000"
+/// SHA-512 388cd99739c0fa37...
+const ABSOLUTE: str = "1f8b08000000000002ffedcd410a82601404e077942e10faa3741fc51681a2a476fe1eada27504e1f76d6698cd54dbb454cbd48ff33c9caf8fdb18df57a74bdbbe327d666ade7aeea594a6c4a98e1fd8d7adbbe77d1c53df0d010000000000000000c0ff790243da2d0e00280000"
+/// SHA-512 d28f075d19dbfcc7...
+const THROUGH_LINK: str = "1f8b08000000000002ffedd4410ec2201085e1394a2fa02022f7a1b631da3610db7a7e27c685612fc6f4ff580c61c3e2e54d8ee7215e7a13f7b759bec4aae0fd6baa722af771d7f7839e208d950ad6798977fd5eb6290d820dcbeffea77591dff5df96fd0fc149e3cc3265fa5f2b7f93a7764ca9dbf58feb5837ff6391bff327cffeafa18d1d4b1000000000000000000000803ff704db438a0b00280000"
+/// SHA-512 726492f9bd2efe51...
+const HARD_LINK: str = "1f8b08000000000002ffedd3310a84400c85e11cc513a8330ce379822bc25a38388ad7372c1662afb2f87f2912d224cd4bda0eda779596df2c17a94d0ce1d7cdb91b7f986defaca214b5dc60c9b34e765ede691c042f96f6fc27cd79fd3c95ffd3ec7cf48d14aeeae6f6d2cfc83f000000000000000000000000fedb06365200ce00280000"
+/// SHA-512 9e6fdd491d036a9d...
+const CUT: str = "1f8b08000000000002ffedcd310ac2401086d1398a27d05d897a9e2584802914a3f777498a407a0392f7bd62e06fe659daa1f4dda91cef63fca854bb36cd746bab9b6f97659bf79cf239c721c5067dc67779d5f7b1cf1e03000000000000001092"
+
+/// Unpacks `hex` both ways, on one thread and on two, and returns the index or why it failed.
+priv fn try_unpack(hex: str, split: bool, sha512: Option<str>) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, pmblood.posix.Posix }
+{
+    let bytes = std.text.from_hex(hex) ?? []
+    let digest: Vec<u8> = []
+    for b in std.crypto.sha512(bytes.view_of()) { digest.push(b) }
+    let expected: str = if sha512 is .Some(given) { given.clone() } else { std.text.to_hex(digest) }
+    let job = Job {
+        label: "t", url: "", sha512: move expected, executables: [], native: false, direct: false,
+        places: [], arrived: std.sync.Atomic.new(1), claimed: std.sync.Atomic.new(0),
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed("pmblood-test")
+    let root = "/tmp/pmblood-test-$pid-$seed"
+    let _ = try std.sys.Fs.make_dir_all(root)
+    defer { let _ = try std.sys.Fs.remove_tree(root) }
+    let sent: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    try {
+        let index = unpack(job, "$root/p", split) { mut into =>
+            if sent.fetch_add(1, .AcqRel) > 0 { return .Some(0) }
+            into.push_bytes(bytes.view_of())
+            .Some(bytes.len())
+        }?
+        if std.sys.Fs.exists("$root/evil") ?? true { return "escaped" }
+        (index.to_str() ?? "").replace("\0", " ")
+    } catch {
+        pmblood.Error { message } => message,
+        std.os.Errno { code } => "errno $code",
+    }
+}
+
+test "a tarball unpacks and lists its folders before its files" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, pmblood.posix.Posix } {
+        for split in [false, true] { assert try_unpack(GOOD, split, .None) == "dlib fa.js flib/b.js " }
+    }
+}
+
+test "a tarball cannot write outside its folder" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, pmblood.posix.Posix } {
+        for split in [false, true] {
+            for hostile in [PARENT, ABSOLUTE, THROUGH_LINK, HARD_LINK] {
+                assert try_unpack(hostile, split, .None).contains("unsafe path")
+            }
+            assert !(std.sys.Fs.exists("/tmp/pmblood-evil")?)
+        }
+    }
+}
+
+test "a damaged tarball or a wrong hash is refused" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, pmblood.posix.Posix } {
+        for split in [false, true] {
+            assert try_unpack(CUT, split, .None).contains("damaged")
+            assert try_unpack(GOOD, split, .Some("00")).contains("does not match the integrity")
+        }
+    }
+}

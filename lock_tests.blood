@@ -1,0 +1,163 @@
+namespace pmblood.lock
+
+priv fn linux() -> Platform { Platform { os: "linux", cpu: "x64", libc: "glibc" } }
+
+priv fn hash() -> str {
+    // SHA-512 of the empty string.
+    "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="
+}
+
+priv fn doc(entry: str) -> str {
+    "{\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"app\"},$entry}}"
+}
+
+priv fn refusal(source: str) -> str {
+    try { let _ = parse(source, linux())?; "accepted" } catch { Error { message } => message }
+}
+
+test "paths cannot leave the project" {
+    assert is_safe_path("a/b")
+    assert !is_safe_path("../a")
+    assert !is_safe_path("a/../../b")
+    assert !is_safe_path("/etc/passwd")
+    assert !is_safe_path("a//b")
+    assert !is_safe_path("a\\b")
+    assert !is_safe_path("")
+}
+
+test "package paths are chains of node_modules" {
+    assert is_package_path("node_modules/a")
+    assert is_package_path("node_modules/@s/a/node_modules/b")
+    assert !is_package_path("node_modules")
+    assert !is_package_path("node_modules/@s")
+    assert !is_package_path("node_modules/a/b")
+    assert !is_package_path("node_modules/.bin")
+    assert !is_package_path("node_modules/../../x")
+}
+
+test "urls cannot inject curl options" {
+    assert is_safe_url("https://registry.npmjs.org/a/-/a-1.0.0.tgz")
+    assert !is_safe_url("http://registry.npmjs.org/a.tgz")
+    assert !is_safe_url("https://x/a\"\noutput = \"/etc/x")
+    assert !is_safe_url("file:///etc/passwd")
+}
+
+test "platform rules follow npm" {
+    assert admits([], "linux")
+    assert admits(["linux", "darwin"], "linux")
+    assert !admits(["darwin"], "linux")
+    assert !admits(["!linux"], "linux")
+    assert admits(["!win32"], "linux")
+}
+
+test "integrity picks sha512 and decodes it" {
+    let hex = sha512_hex("sha1-abc= ${hash()}") ?? ""
+    assert hex.len() == 128
+    assert hex.starts_with("cf83e1357eefb8bd")
+    assert sha512_hex("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=") is .None
+}
+
+test "a package becomes one install step" {
+    let plan = parse(doc("\"node_modules/@s/a\":{\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\",\"bin\":{\"a\":\"./cli.js\"},\"hasInstallScript\":true}"), linux())?
+    assert plan.packages.len() == 1
+    assert plan.packages[0].path == "node_modules/@s/a"
+    assert plan.packages[0].bins[0].target == "cli.js"
+    assert plan.packages[0].has_scripts
+    assert package_name(plan.packages[0].path) == "@s/a"
+}
+
+test "an optional package for another platform is skipped" {
+    let plan = parse(doc("\"node_modules/a\":{\"optional\":true,\"os\":[\"darwin\"]}"), linux())?
+    assert plan.packages.len() == 0 && plan.skipped == 1
+}
+
+test "hostile or unsupported lockfiles are refused" {
+    assert refusal("{") == "package-lock.json is not valid JSON"
+    assert refusal("{\"lockfileVersion\":1}").contains("lockfileVersion 2 or 3")
+    assert refusal(doc("\"node_modules/../../x\":{}")).contains("unsafe package path")
+    assert refusal(doc("\"node_modules/a\":{\"resolved\":\"git+ssh://x\"}")).contains("not an https tarball")
+    assert refusal(doc("\"node_modules/a\":{\"resolved\":\"https://r/a.tgz\"}")).contains("no sha512")
+    assert refusal(doc("\"node_modules/a\":{\"link\":true,\"resolved\":\"../x\"}")).contains("outside the project")
+    assert refusal(doc("\"node_modules/a\":{\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\",\"bin\":{\"../x\":\"a.js\"}}")).contains("unsafe bin")
+}
+
+test "an optional binary for the other libc is skipped even when npm does not say so" {
+    let entry = "\"node_modules/@next/swc-linux-x64-musl\":{\"optional\":true,\"os\":[\"linux\"],\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\"}"
+    assert parse(doc(entry), linux())?.skipped == 1
+    assert parse(doc(entry), Platform { os: "linux", cpu: "x64", libc: "musl" })?.packages.len() == 1
+    // A package that is not optional is always installed, whatever its name.
+    assert parse(doc(entry.replace("\"optional\":true,", "")), linux())?.packages.len() == 1
+}
+
+test "what the project asks for is marked as direct" {
+    let fields = "\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\""
+    let source = "{\"lockfileVersion\":3,\"packages\":{\"\":{\"devDependencies\":{\"@s/a\":\"1\"}},\"node_modules/@s/a\":{$fields},\"node_modules/b\":{$fields}}}"
+    let plan = parse(source, linux())?
+    assert plan.packages[0].direct && !plan.packages[1].direct
+}
+
+test "musl builds are recognised however their name spells it" {
+    let fields = "\"optional\":true,\"os\":[\"linux\"],\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\""
+    for name in ["@img/sharp-linuxmusl-x64", "@img/sharp-libvips-linuxmusl-x64", "@oven/bun-linux-x64-musl-baseline", "a-linux-arm-musleabihf"] {
+        assert parse(doc("\"node_modules/$name\":{$fields}"), linux())?.skipped == 1
+    }
+    assert parse(doc("\"node_modules/@img/sharp-linux-x64\":{$fields}"), linux())?.packages.len() == 1
+}
+
+test "what only a skipped package needs is skipped too" {
+    let fields = "\"optional\":true,\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\""
+    let source = "{\"lockfileVersion\":3,\"packages\":{\"\":{\"optionalDependencies\":{\"wasm\":\"1\",\"kept\":\"1\"}},\"node_modules/wasm\":{$fields,\"cpu\":[\"wasm32\"],\"dependencies\":{\"orphan\":\"1\",\"shared\":\"1\"}},\"node_modules/kept\":{$fields,\"dependencies\":{\"shared\":\"1\"}},\"node_modules/shared\":{$fields},\"node_modules/orphan\":{$fields}}}"
+    let plan = parse(source, linux())?
+    let paths = ""
+    for package in plan.packages { paths.push("${package.path} ") }
+    assert paths == "node_modules/kept node_modules/shared "
+    assert plan.skipped == 2
+}
+
+test "a dependency resolves to the nearest node_modules" {
+    let installed: Set<str> = Set.new()
+    for path in ["node_modules/b", "node_modules/a/node_modules/b"] { let _ = installed.insert(path.clone()) }
+    assert resolve("node_modules/a", "b", installed) == .Some("node_modules/a/node_modules/b")
+    assert resolve("node_modules/c", "b", installed) == .Some("node_modules/b")
+    assert resolve("packages/app", "b", installed) == .Some("node_modules/b")
+    assert resolve("", "c", installed) is .None
+}
+
+priv fn source_refusal(fields: str) -> str {
+    try {
+        let plan = parse(doc("\"node_modules/lodash\":{$fields,\"integrity\":\"${hash()}\"}"), linux())?
+        check_sources(plan.packages, [NPM.clone()])?
+        "accepted"
+    } catch { Error { message } => message }
+}
+
+test "a tarball must come from an allowed server and be the package it says" {
+    assert source_refusal("\"resolved\":\"https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz\"") == "accepted"
+    assert source_refusal("\"resolved\":\"https://evil.example/lodash/-/lodash-4.17.21.tgz\"").contains("not allowed")
+    assert source_refusal("\"resolved\":\"https://registry.npmjs.org@evil.example/lodash/-/l.tgz\"").contains("not allowed")
+    assert source_refusal("\"resolved\":\"https://registry.npmjs.org.evil.example/lodash/-/l.tgz\"").contains("not allowed")
+    assert source_refusal("\"resolved\":\"https://registry.npmjs.org/evil/-/evil-1.0.0.tgz\"").contains("another package")
+    // package.json can ask for an alias, and then the lockfile names the real package.
+    assert source_refusal("\"name\":\"lodash-es\",\"resolved\":\"https://registry.npmjs.org/lodash-es/-/lodash-es-4.17.21.tgz\"") == "accepted"
+}
+
+priv fn answer(manifest: str) -> str {
+    try {
+        let plan = parse("{\"lockfileVersion\":3,\"packages\":{\"\":{\"dependencies\":{\"a\":\"^1\"}}}}", linux())?
+        check_in_sync(plan.projects[0], manifest)?
+        "same"
+    } catch { Error { message } => message }
+}
+
+test "package.json and the lockfile must ask for the same" {
+    assert answer("{\"dependencies\":{\"a\":\"^1\"},\"scripts\":{\"x\":\"y\"}}") == "same"
+    assert answer("{\"dependencies\":{\"a\":\"^2\"}}").contains("asks for a@^2")
+    assert answer("{}").contains("has a@^1")
+    assert answer("nope").contains("not valid JSON")
+}
+
+test "names cannot send commands to the terminal" {
+    assert printable("a\x1b[2Jb") == "a?[2Jb"
+    assert !is_safe_path("a\x1b[2J")
+    assert refusal(doc("\"node_modules/a\":{\"version\":\"1\\u001b[2J\",\"resolved\":\"https://r/a.tgz\",\"integrity\":\"${hash()}\"}")).contains("unsafe name or version")
+}

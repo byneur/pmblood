@@ -1,0 +1,72 @@
+/// The few POSIX calls pmblood makes directly. Paths are relative to an open folder, which spares the
+/// kernel a walk through long names for every file. Each path is bytes that end in a NUL.
+namespace pmblood.posix
+
+pub shareable extern service Posix {
+    priv fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    priv fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    priv fn linkat(from_dir: i32, @ptr from_path: [u8], to_dir: i32, @ptr to_path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    priv fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    priv fn close(fd: i32) -> i32 = "close"
+}
+
+/// `path` as C wants it.
+pub fn c_path(path: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(path.len() + 1)
+    out.append_copy(std.bytes.of_str(path))
+    out.push(0)
+    out
+}
+
+/// Refuses bytes that C would read past, or that would name something shorter than they look.
+priv fn check(path: [u8]) {
+    assert path.len() > 1 && path[path.len() - 1] == 0
+}
+
+pub fn open_dir(path: [u8]) -> i32 needs { Posix } fails { std.os.Errno } {
+    check(path)
+    Posix.openat(std.os.AT_FDCWD, path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+}
+
+pub fn open_read(path: [u8]) -> i32 needs { Posix } fails { std.os.Errno } {
+    check(path)
+    Posix.openat(std.os.AT_FDCWD, path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+}
+
+/// Creates or empties `path` inside `dir`, never through a link.
+pub fn create(dir: i32, path: [u8], mode: u32) -> i32 needs { Posix } fails { std.os.Errno } {
+    check(path)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC | std.os.o_nofollow()
+    Posix.openat(dir, path, flags, mode)?
+}
+
+/// Creates a folder inside `dir`; one that is already there is fine.
+pub fn make_dir(dir: i32, path: [u8]) needs { Posix } fails { std.os.Errno } {
+    check(path)
+    try { let _ = Posix.mkdirat(dir, path, 0o755)? } catch {
+        e => if e.code != std.os.EEXIST { fail e },
+    }
+}
+
+/// Hard-links `path` from one folder to the same place in another.
+pub fn link(from_dir: i32, to_dir: i32, path: [u8]) needs { Posix } fails { std.os.Errno } {
+    check(path)
+    let _ = Posix.linkat(from_dir, path, to_dir, path, 0)?
+}
+
+/// Adds up to `max` bytes to `into` and answers how many, or 0 at the end.
+pub fn read(fd: i32, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Posix } fails { std.os.Errno } {
+    let at = into.len()
+    into.resize(at + max, 0)
+    let n = Posix.read(fd, mut into.slice_mut(at, at + max))?.to_u64()
+    into.truncate(at + n)
+    n
+}
+
+pub fn write_all(fd: i32, bytes: [u8]) needs { Posix } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() { at += Posix.write(fd, bytes[at..bytes.len()])?.to_u64() }
+}
+
+pub fn close(fd: i32) needs { Posix } { let _ = Posix.close(fd) }

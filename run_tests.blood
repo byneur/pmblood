@@ -1,0 +1,16 @@
+namespace pmblood.run
+
+priv fn some() -> Vec<Script> {
+    [
+        Script { name: "build", command: "tsc" },
+        Script { name: "prebuild", command: "clean" },
+        Script { name: "postbuild", command: "pack" },
+        Script { name: "test", command: "vitest # fast" },
+    ]
+}
+
+test "a script runs with what goes before and after it" {
+    assert shell_line(some(), "build") == .Some("(\nclean\n) && (\ntsc \"$@\"\n) && (\npack\n)")
+    assert shell_line(some(), "test") == .Some("(\nvitest # fast \"$@\"\n)")
+    assert shell_line(some(), "nope") is .None
+}

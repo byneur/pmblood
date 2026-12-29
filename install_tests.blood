@@ -1,0 +1,29 @@
+namespace pmblood.install
+
+test "a failed swap puts the old node_modules back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/node_modules/a")?
+        std.sys.write_text("/app/node_modules/a/index.js", "old")?
+        std.sys.Fs.make_dir_all("/app/staged")?
+        let swapped: Option<()> = try replace("/app/staged/missing", "/app/node_modules", "/app/staged/old")
+        assert swapped is .None
+        assert std.sys.Fs.read_text("/app/node_modules/a/index.js")? == "old"
+    }
+}
+
+test "a swap replaces the old node_modules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/node_modules")?
+        std.sys.write_text("/app/node_modules/old.js", "old")?
+        std.sys.Fs.make_dir_all("/app/staged/node_modules")?
+        std.sys.write_text("/app/staged/node_modules/new.js", "new")?
+        replace("/app/staged/node_modules", "/app/node_modules", "/app/staged/old")?
+        assert std.sys.Fs.exists("/app/node_modules/new.js")?
+        assert !std.sys.Fs.exists("/app/node_modules/old.js")?
+    }
+}
+
+test "links climb to the project folder" {
+    assert climb("node_modules/a") == "../"
+    assert climb("node_modules/@s/a") == "../../"
+}

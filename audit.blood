@@ -1,0 +1,100 @@
+/// `pmblood audit`: asks npm which locked versions have known vulnerabilities.
+namespace pmblood.audit
+
+const SERVICE: str = "https://registry.npmjs.org/-/npm/v1/security/advisories/bulk"
+
+pub struct Report {
+    pub text: str
+    pub found: u64
+}
+
+/// Sends the name and version of every locked package from npm. Packages from other servers are left
+/// out: their names may be private.
+pub fn run(dir: str, prod: bool) -> Report
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let source = pmblood.install.read_lock(dir)?
+    let platform = pmblood.install.host()?
+    let plan = pmblood.lock.parse(source, platform) catch {
+        pmblood.lock.Error { message } => fail pmblood.Error { message },
+    }
+    let versions: Map<str, Vec<str>> = Map.new()
+    let names: Vec<str> = []
+    let private: u64 = 0
+    for p in plan.packages {
+        if prod && p.dev { continue }
+        if pmblood.lock.host_of(p.url) != pmblood.lock.NPM { private += 1; continue }
+        let known = versions.lookup(p.name) ?? []
+        if known.is_empty() { names.push(p.name.clone()) }
+        if !known.contains(p.version) { known.push(p.version.clone()) }
+        versions.insert(p.name.clone(), move known)
+    }
+    let answer = ask(question(names, versions))?
+    let doc = std.json.Value.parse(answer) catch {
+        std.json.Bad { .. } => fail pmblood.Error { message: "npm's answer is not valid JSON" },
+    }
+    let report = read(doc, versions)
+    if report.found == 0 { report.text = "No known vulnerabilities in ${pmblood.lock.count(names.len(), "package", "packages")}\n" }
+    if private > 0 { report.text.push("Not checked, from other servers: ${pmblood.lock.count(private, "package", "packages")}\n") }
+    report
+}
+
+/// `{"name":["version"]}`. `pmblood.lock` lets no name or version have a quote or a backslash.
+pub fn question(names: Vec<str>, versions: Map<str, Vec<str>>) -> str {
+    let out = "{"
+    for name in names {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$name\":[\"${std.text.join(versions.lookup(name) ?? [], "\",\"")}\"]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn ask(body: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let root = pmblood.install.store_root()?
+    let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
+    let tmp = "$root/tmp-$pid-$seed"
+    std.sys.Fs.make_dir_all(tmp)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    std.sys.write_text("$tmp/question.json", body)?
+    let cmd = std.sys.command("curl")
+    for arg in pmblood.store.CURL { cmd.args.push(arg.clone()) }
+    for arg in ["30", "--header", "content-type: application/json", "--data-binary", "@$tmp/question.json", SERVICE] { cmd.args.push(arg.clone()) }
+    let done = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail pmblood.Error { message: "could not run curl" },
+    }
+    if !(done.status is .Code(0)) { fail pmblood.Error { message: "npm did not answer\n${pmblood.lock.printable(done.stderr.trim())}" } }
+    done.stdout
+}
+
+/// The advisories in npm's answer, `{"name":[{"severity","title","url"}]}`.
+pub fn read(doc: std.json.Value, versions: Map<str, Vec<str>>) -> Report {
+    let out = Report { text: "", found: 0 }
+    let affected: u64 = 0
+    match doc {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let name: str = keys.get(i).clone()
+            let .Some(ours) = versions.lookup(name) else { continue }
+            match values.get(i) {
+                .List { items } => {
+                    if items.len() > 0 { affected += 1 }
+                    for j in 0..items.len() {
+                        let item = items.get(j)
+                        out.found += 1
+                        out.text.push("${field(item, "severity")}: $name ${std.text.join(ours, ", ")}: ${field(item, "title")}\n    ${field(item, "url")}\n")
+                    }
+                },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+    out.text.push("${pmblood.lock.count(out.found, "known vulnerability", "known vulnerabilities")} in ${pmblood.lock.count(affected, "package", "packages")}\n")
+    out
+}
+
+priv fn field(item: std.json.Value, name: str) -> str { pmblood.lock.printable(pmblood.lock.text(item, name)) }

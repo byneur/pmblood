@@ -1,0 +1,113 @@
+/// `pmblood run` and `pmblood exec`, and the commands that let npm choose versions.
+namespace pmblood.run
+
+/// The scripts in package.json, one on each line.
+pub fn list(dir: str) -> str needs { std.sys.Fs } fails { pmblood.Error } {
+    let out = ""
+    for script in scripts(dir)? { out.push("${pmblood.lock.printable(script.name)}\n    ${pmblood.lock.printable(script.command)}\n") }
+    if out.is_empty() { "package.json has no scripts\n" } else { out }
+}
+
+/// Becomes the shell that runs a script, so signals and the terminal work as if pmblood was not there.
+/// Like npm, it runs `preNAME` and `postNAME` too. Returns only if it fails.
+pub fn script(dir: str, name: str, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.FsSys }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let found = scripts(dir)?
+    let line = shell_line(found, name) ?? ""
+    if line.is_empty() { fail pmblood.Error { message: "package.json has no script called ${pmblood.lock.printable(name)}; pmblood run lists them" } }
+    std.sys.Stdio.eprintln("$ ${pmblood.lock.printable(command_of(found, name) ?? "")}")
+    shell(line, name, args)?
+}
+
+/// Becomes a command from `node_modules/.bin`, or from PATH if it is not there.
+pub fn exec(args: Vec<str>)
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.FsSys }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    shell("exec \"$@\"", "", args)?
+}
+
+pub struct Script {
+    pub name: str
+    pub command: str
+}
+
+priv fn scripts(dir: str) -> Vec<Script> needs { std.sys.Fs } fails { pmblood.Error } {
+    let manifest = pmblood.install.read_manifest(dir)?
+    let doc = std.json.Value.parse(manifest) catch {
+        std.json.Bad { .. } => fail pmblood.Error { message: "package.json is not valid JSON" },
+    }
+    let out: Vec<Script> = []
+    if doc.get_view("scripts") is .Some(found) {
+        match found {
+            .Object { keys, values } => for i in 0..keys.len() {
+                out.push(Script { name: keys.get(i).clone(), command: pmblood.lock.text_of(values.get(i)) })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn command_of(scripts: Vec<Script>, name: str) -> Option<str> {
+    for script in scripts { if script.name == name { return .Some(script.command.clone()) } }
+    .None
+}
+
+/// The arguments stay outside the line as `"$@"`, so the shell never reads them as code.
+pub fn shell_line(scripts: Vec<Script>, name: str) -> Option<str> {
+    let main = command_of(scripts, name)?
+    let out = ""
+    if command_of(scripts, "pre$name") is .Some(before) { out.push("(\n$before\n) && ") }
+    out.push("(\n$main \"$@\"\n)")
+    if command_of(scripts, "post$name") is .Some(after) { out.push(" && (\n$after\n)") }
+    .Some(out)
+}
+
+priv fn shell(line: str, event: str, args: Vec<str>)
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.FsSys }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let here = std.sys.cwd()?
+    let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let env = try {
+        let env = std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes())?
+        env = std.sys.EnvMap.set(move env, "PATH", "$here/node_modules/.bin:$path")?
+        if event.is_empty() { env } else { std.sys.EnvMap.set(move env, "npm_lifecycle_event", event)? }
+    } catch { std.Malformed { .. } => fail pmblood.Error { message: "the environment has an entry that is not valid" } }
+    let argv: Vec<str> = ["sh", "-c", line.clone(), "pmblood"]
+    for arg in args { argv.push(arg.clone()) }
+    // Blood ignores SIGPIPE, and the shell would inherit that: `yes | head` would never end.
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, 0)
+    std.sys.exec_replace("/bin/sh", argv, env) catch {
+        std.os.Errno { code } => fail pmblood.Error { message: "could not start /bin/sh (error $code)" },
+    }
+}
+
+/// How long a version must have been public before `add` and `update` accept it. Most hijacked
+/// packages are found and removed within hours.
+const WAIT_NS: i64 = 86_400_000_000_000
+
+/// Runs npm to change package.json and package-lock.json only: it installs nothing and runs no
+/// package's code. npm chooses the versions; pmblood does the rest.
+pub fn npm(dir: str, args: Vec<str>, now: bool)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { pmblood.Error }
+{
+    let cmd = std.sys.command("npm")
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    for arg in args { cmd.args.push(arg.clone()) }
+    for arg in ["--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"] { cmd.args.push(arg.clone()) }
+    if !now {
+        let today = std.sys.Clock.wall()
+        cmd.args.push("--before=${std.time.format_rfc3339(std.time.Timestamp { ns: today.ns - WAIT_NS })}")
+    }
+    let done = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail pmblood.Error { message: "could not run npm, which chooses the versions for this command" },
+    }
+    if !(done.status is .Code(0)) { fail pmblood.Error { message: "npm could not do it; nothing was installed" } }
+}

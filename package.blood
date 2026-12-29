@@ -1,0 +1,7 @@
+Package {
+    name: "pmblood"
+    version: "0.1.0"
+    entry: "pmblood.main"
+    ffi: Ffi { symbols: ["openat", "mkdirat", "linkat", "read", "write", "close"] }
+    deps: [Dep { name: "tar", source: .Blood }]
+}
