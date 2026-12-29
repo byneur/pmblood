@@ -113,8 +113,7 @@ priv fn check(dir: str, plan: pmblood.lock.Plan, hosts: Vec<str>)
 {
     pmblood.lock.check_sources(plan.packages, hosts) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
     for project in plan.projects {
-        let place = if project.path.is_empty() { dir.clone() } else { "$dir/${project.path}" }
-        let manifest = read_manifest(place)?
+        let manifest = read_manifest(if project.path.is_empty() { "$dir" } else { "$dir/${project.path}" })?
         pmblood.lock.check_in_sync(project, manifest) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
     }
 }
@@ -286,9 +285,8 @@ priv fn link_bins(staged: str, package: pmblood.lock.Package) needs { std.sys.Fs
     std.sys.Fs.make_dir_all(dir)?
     for bin in package.bins {
         std.sys.Fs.symlink("../$name/${bin.target}", "$dir/${bin.name}") catch {
-            // Two packages offer the same command: the first one keeps it.
-            std.sys.IoError { kind: .Exists, .. } => (),
-            e => fail e,
+            // When two packages offer the same command, the first one keeps it.
+            e => if !(e.kind is .Exists) { fail e },
         }
     }
 }

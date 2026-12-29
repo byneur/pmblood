@@ -21,6 +21,28 @@ pmblood help             # todos los comandos
 
 El almacén está en `~/.pmblood/store`; `PMBLOOD_STORE` lo cambia de sitio.
 
+## Rendimiento
+
+Proyecto de 630 paquetes ([bench/project](bench/project)), mediana de 15 instalaciones (3 con npm):
+
+| | pmblood 0.1.0 | Bun 1.5.0 | pnpm 12.31.0 | npm 10.9.9 |
+|---|---|---|---|---|
+| Desde cero | 674 ms | 694 ms | 1.901 ms | 10.964 ms |
+| Con caché | 60 ms | 68 ms | 236 ms | 8.284 ms |
+| Sin cambios | 2 ms | 10 ms | 43 ms | 8.445 ms |
+| CPU desde cero | 1.783 ms | 1.658 ms | 5.170 ms | 15.295 ms |
+| Memoria desde cero | 44 MiB | 60 MiB | 420 MiB | 426 MiB |
+| Memoria con caché | 5 MiB | 11 MiB | 140 MiB | 799 MiB |
+| Disco | 469 MiB | 621 MiB | 536 MiB | 765 MiB |
+
+Desde cero manda la red: la diferencia con Bun es menor que la que hay entre una medición y otra, y pmblood gasta algo más de CPU. pnpm va con sus opciones de fábrica; con su almacén global (`enableGlobalVirtualStore`) es más rápido con caché. Los cuatro sin scripts de instalación. Parte del ahorro de disco viene de no instalar los binarios para musl, que no sirven en un sistema con glibc.
+
+Son datos de una sola máquina: Linux x64 de 4 núcleos, el 29 de diciembre de 2026. Para medir en la tuya, con Python 3.9 o posterior:
+
+```sh
+python3 bench/measure.py --rounds 15
+```
+
 ## Seguridad
 
 - **Nunca ejecuta scripts de instalación.** Avisa de qué paquetes los tienen; si te fías de uno y lo necesita: `npm rebuild NOMBRE`.
@@ -48,7 +70,10 @@ Los archivos de `node_modules` son enlaces duros al almacén: si editas uno, cam
 
 ```sh
 blood check && blood test && blood lint
+tests/compare-with-npm.sh   # instala bench/project con pmblood y con npm, y compara cada archivo
 ```
+
+GitHub ejecuta todo esto en cada cambio.
 
 | Archivo | Qué hace |
 |---|---|
@@ -58,3 +83,7 @@ blood check && blood test && blood lint
 | `store.blood` | Descarga, comprueba, descomprime y enlaza |
 | `run.blood`, `audit.blood`, `upkeep.blood` | `run` y `exec`; `audit`; `verify` y `prune` |
 | `posix.blood` | Llamadas al sistema |
+
+## Licencia
+
+[MIT](LICENSE). Proyecto independiente, sin relación con npm ni con los autores de Blood.
