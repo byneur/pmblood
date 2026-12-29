@@ -67,7 +67,7 @@ test "a damaged tarball or a wrong hash is refused" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks, pmblood.posix.Posix } {
         for split in [false, true] {
             assert try_unpack(CUT, split, .None).contains("damaged")
-            assert try_unpack(GOOD, split, .Some("00")).contains("does not match the integrity")
+            assert try_unpack(GOOD, split, .Some("00")).contains("does not match the sha512")
         }
     }
 }

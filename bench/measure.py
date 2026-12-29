@@ -3,6 +3,10 @@
 
     python3 bench/measure.py [--rounds N] [--tools pmblood,bun] [cold|warm|noop ...]
 
+bun-global and pnpm-global are the same tools with their shared store on, which works like
+pmblood's. They have it off by default. pmblood-local puts the packages in the project, as pmblood
+does by itself for the tools that need it.
+
 cold: nothing downloaded yet. warm: everything in the cache, no node_modules. noop: nothing to do.
 
 Each round runs every tool once, in a different order, so a slow moment of the network or the disk
@@ -27,10 +31,17 @@ PMBLOOD = os.path.join(HERE, "..", "pmblood")
 
 # command: the install. cache: the variables that move the tool's cache to a folder. convert: how
 # the tool turns package-lock.json into its own lockfile, so that all install the same versions.
+# settings: a file to write in the project.
 TOOLS = {
     "pmblood": dict(
         command=[PMBLOOD, "install"],
         cache=lambda c: {"PMBLOOD_STORE": c},
+        convert=[PMBLOOD, "import"],
+    ),
+    "pmblood-local": dict(
+        command=[PMBLOOD, "install", "--local"],
+        cache=lambda c: {"PMBLOOD_STORE": c},
+        convert=[PMBLOOD, "import"],
     ),
     "bun": dict(
         command=["bun", "install", "--frozen-lockfile", "--ignore-scripts"],
@@ -41,6 +52,18 @@ TOOLS = {
         command=["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"],
         cache=lambda c: {"XDG_DATA_HOME": c, "XDG_CACHE_HOME": c + "/cache", "XDG_STATE_HOME": c + "/state", "CI": "1"},
         convert=["pnpm", "import"],
+    ),
+    "bun-global": dict(
+        command=["bun", "install", "--frozen-lockfile", "--ignore-scripts", "--linker", "isolated"],
+        cache=lambda c: {"BUN_INSTALL_CACHE_DIR": c, "BUN_INSTALL_GLOBAL_STORE": "1"},
+        convert=["bun", "install", "--lockfile-only"],
+    ),
+    "pnpm-global": dict(
+        command=["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"],
+        # Without CI: pnpm turns its global store off there.
+        cache=lambda c: {"XDG_DATA_HOME": c, "XDG_CACHE_HOME": c + "/cache", "XDG_STATE_HOME": c + "/state", "CI": ""},
+        convert=["pnpm", "import"],
+        settings=("pnpm-workspace.yaml", "enableGlobalVirtualStore: true\n"),
     ),
     "npm": dict(
         command=["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
@@ -121,6 +144,9 @@ def main():
         for name in names:
             shutil.copytree(PROJECT, folder[name], ignore=shutil.ignore_patterns("node_modules"))
             os.makedirs(cache[name])
+            if "settings" in TOOLS[name]:
+                with open(f"{folder[name]}/{TOOLS[name]['settings'][0]}", "w") as f:
+                    f.write(TOOLS[name]["settings"][1])
             version = subprocess.run([TOOLS[name]["command"][0], "--version"], cwd=work, env=env[name], capture_output=True, text=True)
             print(f"{name} {version.stdout.strip().removeprefix('pmblood ')}", end="  ")
             if "convert" in TOOLS[name]:
@@ -152,7 +178,7 @@ def main():
                 wall = [r[0] for r in timed[name]]
                 cpu = statistics.median(r[1] for r in timed[name])
                 space = disk(f"{folder[name]}/node_modules", cache[name])
-                print(f"  {name:8} {statistics.median(wall):6.0f} ms ({min(wall):.0f}-{max(wall):.0f})"
+                print(f"  {name:11} {statistics.median(wall):6.{1 if statistics.median(wall) < 10 else 0}f} ms ({min(wall):.0f}-{max(wall):.0f})"
                       f"  cpu {cpu:6.0f} ms  memory {peak[name]:4.0f} MiB  disk {space:4.0f} MiB")
 
 

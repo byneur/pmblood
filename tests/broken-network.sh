@@ -36,7 +36,7 @@ try() {
 check() {
     local fault=$1 here=$work/$1
     try "$fault" 2 0.3 || { echo "$fault: did not recover"; cat "$here/out"; return 1; }
-    diff -r --no-dereference "$work/good/node_modules" "$here/app/node_modules" || return 1
+    diff -r --no-dereference "$work/good-store/links" "$here/store/links" || return 1
     echo "$fault: recovered with nothing missing"
     if try "$fault" 1000 0.01; then echo "$fault: claimed success"; return 1; fi
     [ ! -e "$here/app/node_modules" ] || { echo "$fault: left a broken node_modules"; return 1; }
@@ -45,6 +45,7 @@ check() {
 
 cp -r "$root/bench/project" "$work/good"
 PMBLOOD_STORE="$work/good-store" "$root/pmblood" install "$work/good" > /dev/null
+[ "$(ls "$work/good-store/links" | wc -l)" -gt 600 ]
 checks=()
 for fault in dies resets silent; do
     check "$fault" &

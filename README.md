@@ -1,6 +1,6 @@
 # pmblood
 
-Gestor de dependencias para proyectos de npm, escrito en [Blood](https://github.com/anomalyco/blood). Añade, actualiza, instala y audita paquetes: lee `package-lock.json`, descarga en paralelo, comprueba cada paquete y enlaza `node_modules` desde un almacén común, así que cada versión ocupa disco una sola vez.
+Gestor de dependencias para proyectos de npm, escrito en [Blood](https://github.com/anomalyco/blood). Prepara cada paquete una sola vez en un almacén común, junto a sus dependencias, y `node_modules` es solo un puñado de enlaces: instalar un proyecto cuyos paquetes ya están ahí tarda milisegundos y no ocupa espacio.
 
 Es experimental: Blood aún no es estable.
 
@@ -11,31 +11,51 @@ Necesita Linux (x64 o arm64) y `curl` 7.75 o posterior. `lock`, `add`, `remove` 
 ```sh
 blood build pmblood.main -o pmblood    # compilar, con Blood 0.0.26
 
-pmblood install          # instala lo que dice package-lock.json
+pmblood install          # instala lo que dice pmblood.lock
 pmblood install --prod   # sin dependencias de desarrollo
 pmblood add react        # añade y instala
 pmblood run build        # script de package.json
+pmblood rebuild esbuild  # ejecuta los scripts de instalación de un paquete
 pmblood audit            # vulnerabilidades conocidas
 pmblood help             # todos los comandos
 ```
 
+En un proyecto de npm basta con `pmblood install`: si no hay `pmblood.lock`, lo crea con las versiones exactas de `package-lock.json`. Guarda los dos en git, porque npm necesita el suyo para `lock`, `add`, `remove` y `update`. Si cambias las dependencias con npm, ejecuta después `pmblood import`.
+
 El almacén está en `~/.pmblood/store`; `PMBLOOD_STORE` lo cambia de sitio.
+
+## Cómo es `node_modules`
+
+- **Cada paquete ve solo lo que declara**, como en pnpm. Si tu código usa un paquete que no está en tu `package.json`, y con npm funcionaba de casualidad, aquí falla: añádelo.
+- **Los paquetes están fuera del proyecto.** Si borras el almacén, los proyectos dejan de funcionar hasta el siguiente `pmblood install`.
+- **`--local`** los pone dentro, en `node_modules/.packages`. Hace falta para copiar `node_modules` a otro sitio, como una imagen de Docker, y es más lento: ver la tabla de abajo.
+- **Se activa solo** si el proyecto pide `next` 15 o posterior, `react-native`, `expo` o `metro`, que no admiten archivos de fuera. `--shared` lo evita, por ejemplo para compilar Next con webpack.
+- **Los proyectos comparten archivos.** Si editas uno dentro de `node_modules`, cambia para todos; `pmblood verify` lo detecta. Lo mismo pasa con las herramientas que escriben dentro de un paquete, como Prisma si no le das una carpeta de salida: usa `--local`.
+
+Probado con webpack, Vite, Next, Jest, ESLint, Babel, Tailwind, TypeScript, Prettier y Metro.
 
 ## Rendimiento
 
-Proyecto de 630 paquetes ([bench/project](bench/project)), mediana de 15 instalaciones (3 con npm):
+Proyecto de 613 paquetes ([bench/project](bench/project)), mediana de 15 instalaciones (9 desde cero, 3 con npm):
 
 | | pmblood 0.1.0 | Bun 1.5.0 | pnpm 12.31.0 | npm 10.9.9 |
 |---|---|---|---|---|
-| Desde cero | 674 ms | 694 ms | 1.901 ms | 10.964 ms |
-| Con caché | 60 ms | 68 ms | 236 ms | 8.284 ms |
-| Sin cambios | 2 ms | 10 ms | 43 ms | 8.445 ms |
-| CPU desde cero | 1.783 ms | 1.658 ms | 5.170 ms | 15.295 ms |
-| Memoria desde cero | 44 MiB | 60 MiB | 420 MiB | 426 MiB |
-| Memoria con caché | 5 MiB | 11 MiB | 140 MiB | 799 MiB |
-| Disco | 469 MiB | 621 MiB | 536 MiB | 765 MiB |
+| Con caché | 8 ms | 79 ms | 251 ms | 8.817 ms |
+| Con caché y almacén global | 8 ms | 42 ms | 139 ms | no tiene |
+| Con caché y `--local` | 88 ms | – | – | – |
+| Sin cambios | 2 ms | 10 ms | 45 ms | 8.790 ms |
+| Desde cero | 759 ms | 755 ms | 2.305 ms | 10.630 ms |
+| CPU desde cero | 2.120 ms | 1.977 ms | 5.895 ms | 14.734 ms |
+| Memoria desde cero | 47 MiB | 76 MiB | 487 MiB | 444 MiB |
+| Memoria con caché | 3 MiB | 16 MiB | 143 MiB | 828 MiB |
+| Disco | 480 MiB | 621 MiB | 541 MiB | 765 MiB |
 
-Desde cero manda la red: la diferencia con Bun es menor que la que hay entre una medición y otra, y pmblood gasta algo más de CPU. pnpm va con sus opciones de fábrica; con su almacén global (`enableGlobalVirtualStore`) es más rápido con caché. Los cuatro sin scripts de instalación. Parte del ahorro de disco viene de no instalar los binarios para musl, que no sirven en un sistema con glibc.
+- **Con caché** está la diferencia. Bun y pnpm también tienen un almacén global como el de pmblood, pero viene desactivado: `BUN_INSTALL_GLOBAL_STORE=1` con `--linker isolated`, y `enableGlobalVirtualStore`.
+- **Desde cero** manda la red: pmblood y Bun empatan, y pmblood gasta algo más de CPU.
+- **Con `--local`**, que Next 15 y React Native necesitan, pmblood va como Bun, no más rápido.
+- **Disco:** parte del ahorro viene de no instalar los binarios para musl, que no sirven en un sistema con glibc.
+
+Todos sin scripts de instalación. De una medición a otra hay diferencias: Bun con almacén global ha dado entre 29 y 42 ms.
 
 Son datos de una sola máquina: Linux x64 de 4 núcleos, el 29 de diciembre de 2026. Para medir en la tuya, con Python 3.9 o posterior:
 
@@ -45,10 +65,11 @@ python3 bench/measure.py --rounds 15
 
 ## Seguridad
 
-- **Nunca ejecuta scripts de instalación.** Avisa de qué paquetes los tienen; si te fías de uno y lo necesita: `npm rebuild NOMBRE`.
+- **Nunca ejecuta scripts de instalación.** Avisa de qué paquetes los tienen; si te fías de uno y lo necesita: `pmblood rebuild NOMBRE`.
 - **Solo descarga de `registry.npmjs.org`** y exige que cada URL sea la del paquete que dice ser. `--allow-host` permite otro servidor.
 - **Exige SHA-512** y lo comprueba antes de guardar o enlazar nada.
-- **`package.json` y `package-lock.json` deben coincidir.**
+- **`package.json` y `pmblood.lock` deben coincidir.**
+- **Un proyecto no puede alterar los paquetes de otro:** el nombre de cada paquete en el almacén sale de su contenido y del de todo lo que usa, y pmblood lo calcula siempre, sin fiarse del lockfile.
 - **Espera de 24 horas:** `lock`, `add`, `remove` y `update` ignoran versiones recién publicadas, salvo con `--now`.
 - **Rechaza tarballs** con rutas o enlaces hacia fuera de su carpeta, de más de 1 GiB, o de más de 2 GiB descomprimidos.
 - **Todo o nada:** si se corta la conexión, pide otra vez lo que falta, y si aun así algo falla, el `node_modules` anterior sigue igual.
@@ -59,18 +80,17 @@ El TLS lo hace `curl`, porque el de Blood no está auditado. El SHA-512 sí es e
 ## Qué no hace todavía
 
 - Elegir versiones sin npm.
+- Paquetes de npm que dependen de una carpeta de tu propio repositorio.
 - Dependencias de git o de carpetas, lockfiles v1, paquetes sin SHA-512.
 - Registros privados con contraseña o token.
-- Dependencias anidadas dentro de un workspace.
 - Windows. macOS no se ha probado.
-
-Los archivos de `node_modules` son enlaces duros al almacén: si editas uno, cambia en todos los proyectos que lo usan. `pmblood verify` lo detecta.
 
 ## Desarrollo
 
 ```sh
 blood check && blood test && blood lint
-tests/compare-with-npm.sh   # instala bench/project con pmblood y con npm, y compara cada archivo
+tests/compare-with-npm.sh   # cada paquete encuentra las mismas versiones y archivos que con npm
+tests/shared-store.sh       # daña, borra y mueve cosas, y comprueba que se recupera
 tests/broken-network.sh     # instala con descargas que se cortan
 ```
 
@@ -79,10 +99,12 @@ GitHub ejecuta todo esto en cada cambio.
 | Archivo | Qué hace |
 |---|---|
 | `main.blood` | Comandos y opciones |
-| `lock.blood` | Lee y comprueba el lockfile |
+| `lock.blood` | Lee, escribe y comprueba `pmblood.lock` |
+| `npm.blood` | Convierte `package-lock.json` |
+| `graph.blood` | Elige los paquetes de esta máquina y les da nombre en el almacén |
 | `install.blood` | Orden de la instalación y cambio de `node_modules` |
-| `store.blood` | Descarga, comprueba, descomprime y enlaza |
-| `run.blood`, `audit.blood`, `upkeep.blood` | `run` y `exec`; `audit`; `verify` y `prune` |
+| `store.blood` | Descarga, comprueba, descomprime y prepara los paquetes |
+| `run.blood`, `audit.blood`, `upkeep.blood` | `run`, `exec` y `rebuild`; `audit`; `verify` y `prune` |
 | `posix.blood` | Llamadas al sistema |
 
 ## Licencia

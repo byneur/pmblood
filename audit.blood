@@ -14,16 +14,17 @@ pub fn run(dir: str, prod: bool) -> Report
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { pmblood.Error, std.sys.IoError }
 {
-    let source = pmblood.install.read_lock(dir)?
+    let (source, _) = pmblood.install.find_lock(dir, false)?
+    let lock = pmblood.lock.read(source) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
     let platform = pmblood.install.host()?
-    let plan = pmblood.lock.parse(source, platform) catch {
+    let plan = pmblood.graph.plan(lock, platform, prod) catch {
         pmblood.lock.Error { message } => fail pmblood.Error { message },
     }
     let versions: Map<str, Vec<str>> = Map.new()
     let names: Vec<str> = []
     let private: u64 = 0
-    for p in plan.packages {
-        if prod && p.dev { continue }
+    for mount in plan.mounts {
+        let p = lock.packages[mount.package]
         if pmblood.lock.host_of(p.url) != pmblood.lock.NPM { private += 1; continue }
         let known = versions.lookup(p.name) ?? []
         if known.is_empty() { names.push(p.name.clone()) }
@@ -56,6 +57,9 @@ priv fn ask(body: str) -> str
     fails { pmblood.Error, std.sys.IoError }
 {
     let root = pmblood.install.store_root()?
+    // `pmblood prune` deletes the temporary folders it finds.
+    let guard = pmblood.install.hold(root, .Shared)?
+    defer { let _ = try std.sys.Fs.close(move guard) }
     let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
     let tmp = "$root/tmp-$pid-$seed"
     std.sys.Fs.make_dir_all(tmp)?
@@ -97,4 +101,4 @@ pub fn read(doc: std.json.Value, versions: Map<str, Vec<str>>) -> Report {
     out
 }
 
-priv fn field(item: std.json.Value, name: str) -> str { pmblood.lock.printable(pmblood.lock.text(item, name)) }
+priv fn field(item: std.json.Value, name: str) -> str { pmblood.lock.printable(pmblood.npm.text(item, name)) }

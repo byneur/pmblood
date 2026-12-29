@@ -1,0 +1,11 @@
+namespace pmblood.upkeep
+
+test "a folder in the store tells its package's name and hash" {
+    let digits = "0123456789abcdef"
+    let rest = "0123456789012345678901234567890123456789"
+    for (id, name) in [("a@1.0.0", "a"), ("@s+a@1.0.0-beta-1+x", "@s/a")] {
+        assert name_in("$id-$digits-$rest") == name
+        assert hash_in("$id-$digits-$rest") == digits
+    }
+    assert name_in("cut-short") == "" && hash_in("cut-short") == ""
+}

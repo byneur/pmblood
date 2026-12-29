@@ -1,5 +1,17 @@
-/// Reads npm's `package-lock.json` (versions 2 and 3) into a flat install plan.
+/// pmblood's own lockfile, `pmblood.lock`: which version of everything a project uses, and which
+/// package uses which. It has one fact on each line, so a diff shows what changed and nothing else.
+///
+///     package react-dom 18.3.1
+///       sha512 5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw==
+///       needs loose-envify 1.4.0
+///       needs react 18.3.1
 namespace pmblood.lock
+
+pub const FILE: str = "pmblood.lock"
+const HEADER: str = "pmblood.lock 1"
+
+/// The only server packages come from unless the user allows another one.
+pub const NPM: str = "registry.npmjs.org"
 
 /// The machine packages are installed on, in npm's own vocabulary.
 pub struct Platform {
@@ -8,9 +20,6 @@ pub struct Platform {
     pub libc: str
 }
 
-/// The only server packages come from unless the user allows another one.
-pub const NPM: str = "registry.npmjs.org"
-
 /// A command a package adds to `node_modules/.bin`.
 @derive(Eq)
 pub struct Bin {
@@ -18,50 +27,338 @@ pub struct Bin {
     pub target: str
 }
 
-/// One directory to create under `node_modules`.
+/// Why something is in the lockfile.
+@derive(Eq, Copy)
+pub enum Kind {
+    Needs
+    /// Only for development. Just projects have these.
+    Dev
+    /// Left out on a platform it does not support.
+    Optional
+    /// Used if something else brings it, and otherwise not installed: npm's optional peers.
+    IfPresent
+    /// Another folder of the same repository that nothing asks for. Just the main project has these.
+    Workspace
+}
+
+/// A package that another one uses. `name` is what its code asks for, which can be an alias.
+pub struct Edge {
+    pub kind: Kind
+    pub name: str
+    /// Its place in `Lock.packages`.
+    pub to: u64
+}
+
+/// One version of a package with one choice of versions for what it uses.
 pub struct Package {
-    /// Where it goes, such as `node_modules/a/node_modules/b`.
-    pub path: str
+    pub name: str
+    pub version: str
+    /// 1, or more if the project has the same version with other choices for what it uses.
+    pub copy: u64 = 1
     pub url: str
     /// The SHA-512 of the tarball in lowercase hex. It also names the store entry.
     pub sha512: str
+    pub os: Vec<str>
+    pub cpu: Vec<str>
+    pub libc: Vec<str>
     pub bins: Vec<Bin>
-    pub has_scripts: bool
-    /// Built for certain systems or CPUs. These hold compiled programs, so they are the big ones.
-    pub native: bool
-    /// Asked for by the project itself. These tend to be larger than what they bring along.
-    pub direct: bool
-    /// Needed only for development.
-    pub dev: bool
-    /// The name on the server. It differs from the folder's when package.json gives an alias.
+    pub has_scripts: bool = false
+    pub uses: Vec<Edge>
+}
+
+pub enum Target {
+    /// A place in `Lock.packages`.
+    Package(u64)
+    /// Another folder of the same repository.
+    Folder(str)
+    /// npm left it out: an optional package that it could not find, for example.
+    Nothing
+}
+
+/// Something package.json asks for.
+pub struct Want {
+    pub kind: Kind
     pub name: str
-    pub version: str
+    pub range: str
+    pub to: Target
 }
 
-/// The project or one of its workspaces.
+/// The main project, whose path is "", or one of its workspaces.
 pub struct Project {
-    /// Its folder, or "" for the project itself.
     pub path: str
-    /// What it depends on, as `name@range`.
-    pub wants: Vec<str>
+    pub wants: Vec<Want>
 }
 
-/// A workspace folder linked into `node_modules`.
-pub struct Link {
-    pub path: str
-    pub target: str
-}
-
-pub struct Plan {
-    pub packages: Vec<Package>
-    pub links: Vec<Link>
+pub struct Lock {
     pub projects: Vec<Project>
-    /// Optional packages left out because they are for another platform.
-    pub skipped: u64
+    pub packages: Vec<Package>
 }
 
 pub struct Error {
     pub message: str
+}
+
+/// Built for certain systems or CPUs. These hold compiled programs, so they are the big ones.
+pub fn is_native(p: Package) -> bool { !p.os.is_empty() || !p.cpu.is_empty() }
+
+/// Where npm's server keeps a package.
+pub fn default_url(name: str, version: str) -> str {
+    let parts = name.split("/")
+    "https://$NPM/$name/-/${parts[parts.len() - 1]}-$version.tgz"
+}
+
+priv fn word(kind: Kind) -> str {
+    match kind {
+        .Needs => "needs",
+        .Dev => "dev",
+        .Optional => "optional",
+        .IfPresent => "if-present",
+        .Workspace => "workspace",
+    }
+}
+
+/// `18.3.1`, or `4.4.3#2` for the second copy.
+priv fn label(p: Package) -> str { if p.copy == 1 { p.version.clone() } else { "${p.version}#${p.copy}" } }
+
+/// The version is enough unless the name is an alias.
+priv fn reference(asked: str, p: Package) -> str { if asked == p.name { label(p) } else { "${p.name}@${label(p)}" } }
+
+pub fn write(lock: Lock) -> str {
+    let out = "$HEADER\n"
+    for project in lock.projects {
+        out.push("\nproject ${if project.path.is_empty() { "." } else { project.path.clone() }}\n")
+        for want in project.wants {
+            let to = match want.to {
+                .Package(n) => reference(want.name, lock.packages[n]),
+                .Folder(path) => "./$path",
+                .Nothing => "-",
+            }
+            out.push("  ${word(want.kind)} ${want.name} $to ${want.range}".trim_end())
+            out.push("\n")
+        }
+    }
+    for p in lock.packages {
+        out.push("\npackage ${p.name} ${label(p)}\n")
+        if p.url != default_url(p.name, p.version) { out.push("  url ${p.url}\n") }
+        let digest = std.text.from_hex(p.sha512) ?? []
+        out.push("  sha512 ${std.enc.base64_str(digest.view_of(), .Standard)}\n")
+        if !p.os.is_empty() { out.push("  os ${std.text.join(p.os, " ")}\n") }
+        if !p.cpu.is_empty() { out.push("  cpu ${std.text.join(p.cpu, " ")}\n") }
+        if !p.libc.is_empty() { out.push("  libc ${std.text.join(p.libc, " ")}\n") }
+        for bin in p.bins { out.push("  bin ${bin.name} ${bin.target}\n") }
+        if p.has_scripts { out.push("  scripts\n") }
+        for edge in p.uses { out.push("  ${word(edge.kind)} ${edge.name} ${reference(edge.name, lock.packages[edge.to])}\n") }
+    }
+    out
+}
+
+/// Reads a lockfile. Whoever wrote it may be hostile, so what comes out is safe to use as paths, in
+/// curl's config and on a terminal.
+pub fn read(source: str) -> Lock fails { Error } {
+    let out = Lock { projects: [], packages: [] }
+    // What each edge and want says, in order: a package can come before the ones it uses.
+    let edges: Vec<str> = []
+    let wants: Vec<str> = []
+    let places: Map<str, u64> = Map.new()
+    let number: u64 = 0
+    for line in source.split("\n") {
+        number += 1
+        if number == 1 {
+            if line != HEADER { fail Error { message: "this pmblood cannot read $FILE; it needs one that starts with: $HEADER" } }
+            continue
+        }
+        if line.is_empty() { continue }
+        let words = line.trim().split(" ")
+        let good = if line.starts_with("project ") {
+            let path: str = line["project ".len()..line.len()].clone()
+            let known = false
+            for project in out.projects { if project.path == path { known = true } }
+            // The main one comes first, and `project_paths` stops at the first package.
+            let good = !known && out.packages.is_empty() && (path == ".") == out.projects.is_empty() && (path == "." || is_safe_path(path))
+            out.projects.push(Project { path: if path == "." { "" } else { path.clone() }, wants: [] })
+            good
+        } else if line.starts_with("package ") {
+            words.len() == 3 && begin_package(mut out, words[1], words[2], mut places)
+        } else if !line.starts_with("  ") {
+            false
+        } else if !out.packages.is_empty() {
+            add_fact(mut out.packages[out.packages.len() - 1], words, mut edges)
+        } else if !out.projects.is_empty() {
+            add_want(mut out.projects[out.projects.len() - 1], words, mut wants)
+        } else {
+            false
+        }
+        if !good { fail Error { message: "$FILE, line $number: pmblood does not understand: ${printable(line)}" } }
+    }
+    connect(mut out, edges, wants, places)?
+    out
+}
+
+priv fn begin_package(mut out: Lock, name: str, labelled: str, mut places: Map<str, u64>) -> bool {
+    let parts = labelled.split("#")
+    let copy: Option<u64> = if parts.len() == 1 { .Some(1) } else { try std.num.parse_u64(parts[1]) }
+    let .Some(copy) = copy else { return false }
+    if parts.len() > 2 || !is_name(name) || !is_version(parts[0]) { return false }
+    let full = "$name@$labelled"
+    if places.contains(full) { return false }
+    places.insert(move full, out.packages.len())
+    out.packages.push(Package {
+        name: name.clone(), version: parts[0].clone(), copy, url: default_url(name, parts[0]), sha512: "",
+        os: [], cpu: [], libc: [], bins: [], uses: [],
+    })
+    true
+}
+
+priv fn add_fact(mut p: Package, words: Vec<str>, mut edges: Vec<str>) -> bool {
+    let rest: Vec<str> = []
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    match words[0] {
+        "sha512" => {
+            if rest.len() != 1 { return false }
+            let .Some(hex) = sha512_hex("sha512-${rest[0]}") else { return false }
+            p.sha512 = hex
+        },
+        "url" => {
+            if rest.len() != 1 || !is_safe_url(rest[0]) { return false }
+            p.url = rest[0].clone()
+        },
+        "os" => p.os = move rest,
+        "cpu" => p.cpu = move rest,
+        "libc" => p.libc = move rest,
+        "bin" => {
+            if rest.len() < 2 || !is_command(rest[0]) { return false }
+            // The file's name can have spaces.
+            let all = std.text.join(rest, " ")
+            let target: str = all[rest[0].len() + 1..all.len()].clone()
+            if !is_safe_path(target) { return false }
+            p.bins.push(Bin { name: rest[0].clone(), target })
+        },
+        "scripts" => p.has_scripts = true,
+        "needs" | "optional" | "if-present" => {
+            if rest.len() != 2 || !is_name(rest[0]) { return false }
+            let kind: Kind = match words[0] { "needs" => .Needs, "optional" => .Optional, _ => .IfPresent }
+            edges.push(rest[1].clone())
+            p.uses.push(Edge { kind, name: rest[0].clone(), to: 0 })
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn add_want(mut project: Project, words: Vec<str>, mut wants: Vec<str>) -> bool {
+    let kind: Kind = match words[0] {
+        "needs" => .Needs,
+        "dev" => .Dev,
+        "optional" => .Optional,
+        "if-present" => .IfPresent,
+        "workspace" => .Workspace,
+        _ => return false,
+    }
+    if words.len() < 3 || !is_name(words[1]) { return false }
+    wants.push(words[2].clone())
+    let range: Vec<str> = []
+    for i in 3..words.len() { range.push(words[i].clone()) }
+    project.wants.push(Want { kind, name: words[1].clone(), range: std.text.join(range, " "), to: .Nothing })
+    true
+}
+
+/// Turns what each line says into places in `packages`.
+priv fn connect(mut out: Lock, edges: Vec<str>, wants: Vec<str>, places: Map<str, u64>) fails { Error } {
+    let next: u64 = 0
+    for i in 0..out.packages.len() {
+        if out.packages[i].sha512.is_empty() { fail Error { message: "$FILE has no sha512 for ${out.packages[i].name}" } }
+        let used: Set<str> = Set.new()
+        for j in 0..out.packages[i].uses.len() {
+            let name: str = out.packages[i].uses[j].name.clone()
+            let .Some(to) = place_of(name, edges[next], places) else {
+                fail Error { message: "$FILE has no package $name ${printable(edges[next])}, which ${out.packages[i].name} uses" }
+            }
+            if !used.insert(name.clone()) { fail Error { message: "$FILE says twice which $name ${out.packages[i].name} uses" } }
+            out.packages[i].uses[j].to = to
+            next += 1
+        }
+        // The same choices must always give the same name in the store.
+        out.packages[i].uses.sort_by { a, b => a.name.cmp(b.name) }
+    }
+    next = 0
+    for i in 0..out.projects.len() {
+        for j in 0..out.projects[i].wants.len() {
+            let name: str = out.projects[i].wants[j].name.clone()
+            let said: str = wants[next].clone()
+            next += 1
+            if said == "-" { continue }
+            if said.starts_with("./") {
+                let path: str = said[2..said.len()].clone()
+                if !is_safe_path(path) { fail Error { message: "$FILE: $name links outside the project" } }
+                out.projects[i].wants[j].to = .Folder(path)
+                continue
+            }
+            let .Some(to) = place_of(name, said, places) else {
+                fail Error { message: "$FILE has no package $name ${printable(said)}, which package.json asks for" }
+            }
+            out.projects[i].wants[j].to = .Package(to)
+        }
+    }
+}
+
+priv fn place_of(name: str, said: str, places: Map<str, u64>) -> Option<u64> {
+    places.lookup(if said.contains("@") { said.clone() } else { "$name@$said" })
+}
+
+/// Fails unless package.json and the lockfile ask for the same packages. Without this, a change to
+/// one of them that nobody reviewed in the other would go unnoticed.
+pub fn check_in_sync(project: Project, manifest: str) fails { Error } {
+    let place = if project.path.is_empty() { "package.json" } else { "${project.path}/package.json" }
+    let doc = std.json.Value.parse(manifest) catch { std.json.Bad { .. } => fail Error { message: "$place is not valid JSON" } }
+    let asked: Set<str> = Set.new()
+    for want in pmblood.npm.wants(doc) { let _ = asked.insert(describe(want)) }
+    let locked: Set<str> = Set.new()
+    for want in project.wants { if want.kind != .Workspace { let _ = locked.insert(describe(want)) } }
+    for want in pmblood.npm.wants(doc) {
+        if !locked.contains(describe(want)) { fail Error { message: "$place asks for ${describe(want)}, but $FILE does not; run: pmblood lock" } }
+    }
+    for want in project.wants {
+        if want.kind != .Workspace && !asked.contains(describe(want)) {
+            fail Error { message: "$FILE has ${describe(want)}, but $place does not ask for it; run: pmblood lock" }
+        }
+    }
+}
+
+priv fn describe(want: Want) -> str {
+    let kind = if want.kind == .Needs { "" } else { " (${word(want.kind)})" }
+    printable("${want.name}@${want.range}$kind")
+}
+
+/// Fails unless every tarball comes from an allowed server and belongs to the package that it
+/// claims to be. Someone who edits only the lockfile in a pull request, which few people read,
+/// could otherwise point a well-known name at their own code, with a valid hash.
+pub fn check_source(p: Package, hosts: Vec<str>) fails { Error } {
+    let host = host_of(p.url)
+    if !hosts.contains(host) {
+        fail Error { message: "${p.name} comes from $host, which is not allowed; if you trust it, add: --allow-host $host" }
+    }
+    if !p.url.contains("/${p.name}/-/") {
+        fail Error { message: "$FILE says ${p.name}, but downloads another package: ${p.url}" }
+    }
+}
+
+/// The server in an https URL, with its port and anything written before it.
+pub fn host_of(url: str) -> str {
+    let rest: str = url["https://".len()..url.len()].clone()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { return rest[0..i].clone() }
+    }
+    rest
+}
+
+/// The hex SHA-512 in an `integrity` value, which may list several hashes.
+pub fn sha512_hex(integrity: str) -> Option<str> {
+    for item in integrity.split(" ") {
+        if !item.starts_with("sha512-") { continue }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(item[7..item.len()]), .Standard) ?? []
+        if raw.len() == 64 { return .Some(std.text.to_hex(raw)) }
+    }
+    .None
 }
 
 /// Whether `path` stays inside the folder it is joined to: relative, with no empty, `.` or `..` part.
@@ -69,24 +366,6 @@ pub fn is_safe_path(path: str) -> bool {
     if path.is_empty() || !is_plain(path) { return false }
     for part in path.split("/") {
         if part.is_empty() || part == "." || part == ".." { return false }
-    }
-    true
-}
-
-/// Whether `path` is exactly a chain of `node_modules/<name>`, where a name may have a scope.
-pub fn is_package_path(path: str) -> bool {
-    if !is_safe_path(path) { return false }
-    let parts = path.split("/")
-    let i = 0
-    while i < parts.len() {
-        if parts[i] != "node_modules" { return false }
-        i += 1
-        if i >= parts.len() || parts[i] == "node_modules" || parts[i] == ".bin" { return false }
-        if parts[i].starts_with("@") {
-            i += 1
-            if i >= parts.len() { return false }
-        }
-        i += 1
     }
     true
 }
@@ -101,221 +380,40 @@ pub fn is_safe_url(url: str) -> bool {
     true
 }
 
-/// The name of a package from its path: what follows the last `node_modules/`.
-pub fn package_name(path: str) -> str {
-    let parts = path.split("node_modules/")
-    parts[parts.len() - 1].clone()
-}
-
-/// The hex SHA-512 in an `integrity` value, which may list several hashes.
-pub fn sha512_hex(integrity: str) -> Option<str> {
-    for item in integrity.split(" ") {
-        if !item.starts_with("sha512-") { continue }
-        let raw = std.enc.base64_decode_vec(std.bytes.of_str(item[7..item.len()]), .Standard) ?? []
-        if raw.len() == 64 { return .Some(std.text.to_hex(raw)) }
-    }
-    .None
-}
-
-/// npm's rule for `os`, `cpu` and `libc`: `!x` excludes, and any plain name makes the list exclusive.
-pub fn admits(rules: Vec<str>, value: str) -> bool {
-    let listed = false
-    let matched = false
-    for rule in rules {
-        if rule.starts_with("!") {
-            if rule[1..rule.len()] == value { return false }
-        } else {
-            listed = true
-            if rule == value || rule == "any" { matched = true }
+/// A name npm accepts, with or without a scope. It is safe as a path, and it cannot be `.bin` or
+/// another folder that `node_modules` uses for itself.
+pub fn is_name(name: str) -> bool {
+    let parts = name.split("/")
+    if name.len() > 214 || parts.len() > 2 || parts.len() == 2 && !name.starts_with("@") { return false }
+    for i in 0..parts.len() {
+        let part: str = if i == 0 && parts.len() == 2 { parts[0][1..parts[0].len()].clone() } else { parts[i].clone() }
+        if part.is_empty() || part.starts_with(".") || part == "node_modules" { return false }
+        for j in 0..part.len() {
+            if !is_letter(part.byte(j)) && !is_mark(part.byte(j)) { return false }
         }
     }
-    !listed || matched
+    true
 }
 
-pub fn text(v: std.json.Value, key: str) -> str {
-    let .Some(found) = v.get_view(key) else { return "" }
-    found.as_str() ?? ""
+/// What a version can have, which is also safe as part of a folder's name.
+pub fn is_version(version: str) -> bool {
+    if version.is_empty() || version.len() > 128 { return false }
+    for i in 0..version.len() {
+        let b = version.byte(i)
+        if !is_letter(b) && b != '.' && b != '-' && b != '+' { return false }
+    }
+    true
 }
 
-pub fn text_of(v: std.json.Value) -> str { v.as_str() ?? "" }
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
 
-priv fn flag(v: std.json.Value, key: str) -> bool {
-    let .Some(found) = v.get_view(key) else { return false }
-    found.as_bool() ?? false
+/// The other characters that old and new names have.
+priv fn is_mark(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.' || b == '~' || b == '!' || b == '*' || b == '\'' || b == '(' || b == ')'
 }
 
-/// A field that may be one string or a list of them.
-priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let .Some(found) = v.get_view(key) else { return out }
-    if found.as_str() is .Some(one) {
-        out.push(one)
-        return out
-    }
-    for i in 0..found.len() {
-        if found.at_view(i) is .Some(item) && item.is_str() { out.push(item.as_str() ?? "") }
-    }
-    out
-}
-
-priv fn bins_of(entry: std.json.Value, path: str) -> Vec<Bin> fails { Error } {
-    let out: Vec<Bin> = []
-    let .Some(found) = entry.get_view("bin") else { return out }
-    match found {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                let name: str = keys.get(i).clone()
-                let written = text_of(values.get(i))
-                let target = if written.starts_with("./") { written[2..written.len()].clone() } else { written.clone() }
-                if !is_safe_path(name) || name.contains("/") || !is_safe_path(target) {
-                    fail Error { message: "$path has an unsafe bin entry" }
-                }
-                out.push(Bin { name: name.clone(), target: move target })
-            }
-        },
-        _ => fail Error { message: "$path has a bin entry pmblood does not understand" },
-    }
-    out
-}
-
-/// Turns the text of a lockfile into the work to do on `platform`.
-pub fn parse(source: str, platform: Platform) -> Plan fails { Error } {
-    let doc = std.json.Value.parse(source) catch {
-        std.json.Bad { .. } => fail Error { message: "package-lock.json is not valid JSON" },
-    }
-    let version = if doc.get_view("lockfileVersion") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
-    if version != 2 && version != 3 {
-        fail Error { message: "pmblood needs a package-lock.json with lockfileVersion 2 or 3 (npm 7 or newer)" }
-    }
-    let .Some(entries) = doc.get_view("packages") else {
-        fail Error { message: "package-lock.json has no \"packages\"" }
-    }
-    let plan = Plan { packages: [], links: [], projects: [], skipped: 0 }
-    let wanted = direct_names(entries)
-    match entries {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                let path: str = keys.get(i).clone()
-                add_entry(mut plan, path, values.get(i), platform, wanted)?
-            }
-        },
-        _ => fail Error { message: "\"packages\" in package-lock.json is not an object" },
-    }
-    if plan.skipped > 0 { drop_orphans(mut plan, entries) }
-    plan
-}
-
-/// Drops the optional packages that only a skipped one needed, as npm does.
-priv fn drop_orphans(mut plan: Plan, entries: std.json.Value) {
-    let installed: Set<str> = Set.new()
-    for package in plan.packages { let _ = installed.insert(package.path.clone()) }
-    let needs: Map<str, Vec<str>> = Map.new()
-    let queue: Vec<str> = []
-    let reached: Set<str> = Set.new()
-    match entries {
-        .Object { keys, values } => for i in 0..keys.len() {
-            let path: str = keys.get(i).clone()
-            let entry = values.get(i)
-            // What is not optional stays, and so does what it needs.
-            if !path.starts_with("node_modules/") || installed.contains(path) && !flag(entry, "optional") {
-                queue.push(path.clone())
-                let _ = reached.insert(path.clone())
-            }
-            needs.insert(move path, needed_names(entry))
-        },
-        _ => (),
-    }
-    let next: u64 = 0
-    while next < queue.len() {
-        let path: str = queue[next].clone()
-        next += 1
-        for name in needs.lookup(path) ?? [] {
-            if resolve(path, name, installed) is .Some(found) && reached.insert(found.clone()) { queue.push(move found) }
-        }
-    }
-    let before = plan.packages.len()
-    plan.packages.retain { package => reached.contains(package.path) }
-    plan.skipped += before - plan.packages.len()
-}
-
-priv fn needed_names(entry: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
-    for field in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
-        if entry.get_view(field) is .Some(found) {
-            match found {
-                .Object { keys, .. } => for i in 0..keys.len() { out.push(keys.get(i).clone()) },
-                _ => (),
-            }
-        }
-    }
-    out
-}
-
-/// Where Node finds `name` from the package at `path`: the nearest `node_modules` going up.
-pub fn resolve(path: str, name: str, installed: Set<str>) -> Option<str> {
-    let from: str = path.clone()
-    loop {
-        let candidate = if from.is_empty() { "node_modules/$name" } else { "$from/node_modules/$name" }
-        if installed.contains(candidate) { return .Some(candidate) }
-        if from.is_empty() { return .None }
-        let above: Option<u64> = try std.text.rfind(from, "/node_modules/")
-        from = if above is .Some(at) { from[0..at].clone() } else { "" }
-    }
-}
-
-/// What a package.json, or its copy in the lockfile, asks for.
-pub fn wants(manifest: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
-    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
-        if manifest.get_view(field) is .Some(found) {
-            match found {
-                .Object { keys, values } => for i in 0..keys.len() {
-                    out.push("${keys.get(i)}@${text_of(values.get(i))}")
-                },
-                _ => (),
-            }
-        }
-    }
-    out
-}
-
-/// Fails unless package.json and the lockfile ask for the same packages. Without this, a change to
-/// one of them that nobody reviewed in the other would go unnoticed.
-pub fn check_in_sync(project: Project, manifest: str) fails { Error } {
-    let place = if project.path.is_empty() { "package.json" } else { "${project.path}/package.json" }
-    let doc = std.json.Value.parse(manifest) catch { std.json.Bad { .. } => fail Error { message: "$place is not valid JSON" } }
-    let wanted = wants(doc)
-    for want in wanted {
-        if !project.wants.contains(want) { fail Error { message: "$place asks for ${printable(want)}, but package-lock.json does not; run: pmblood lock" } }
-    }
-    for want in project.wants {
-        if !wanted.contains(want) { fail Error { message: "package-lock.json has ${printable(want)}, but $place does not ask for it; run: pmblood lock" } }
-    }
-}
-
-/// Fails unless every tarball comes from an allowed server and belongs to the package that it
-/// claims to be. Someone who edits only the lockfile in a pull request, which few people read,
-/// could otherwise point a well-known name at their own code, with a valid hash.
-pub fn check_sources(packages: Vec<Package>, hosts: Vec<str>) fails { Error } {
-    for p in packages {
-        let host = host_of(p.url)
-        if !hosts.contains(host) {
-            fail Error { message: "${p.path} comes from $host, which is not allowed; if you trust it, add: --allow-host $host" }
-        }
-        if !p.url.contains("/${p.name}/-/") {
-            fail Error { message: "${p.path} should be ${p.name}, but package-lock.json downloads another package: ${p.url}" }
-        }
-    }
-}
-
-/// The server in an https URL, with its port and anything written before it.
-pub fn host_of(url: str) -> str {
-    let rest: str = url["https://".len()..url.len()].clone()
-    for i in 0..rest.len() {
-        if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { return rest[0..i].clone() }
-    }
-    rest
-}
+/// A name for a file in `node_modules/.bin`.
+pub fn is_command(name: str) -> bool { is_safe_path(name) && !name.contains("/") && !name.contains(" ") }
 
 /// `1 package`, `2 packages`.
 pub fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
@@ -336,83 +434,31 @@ pub fn is_plain(text: str) -> bool {
     true
 }
 
-/// The paths of what the project depends on itself.
-priv fn direct_names(entries: std.json.Value) -> Set<str> {
-    let out: Set<str> = Set.new()
-    let .Some(project) = entries.get_view("") else { return out }
-    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
-        if project.get_view(field) is .Some(found) {
-            match found {
-                .Object { keys, .. } => for i in 0..keys.len() { let _ = out.insert("node_modules/${keys.get(i)}") },
-                _ => (),
-            }
-        }
+/// The folders of the projects in a lockfile, without reading the rest. The main one is "".
+pub fn project_paths(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in source.split("\n") {
+        if line.starts_with("package ") { break }
+        if !line.starts_with("project ") { continue }
+        let path: str = line["project ".len()..line.len()].clone()
+        if path == "." { out.push("") } else if is_safe_path(path) { out.push(path) }
     }
     out
 }
 
-/// npm leaves `libc` out of the lockfile, so read it from the name of an optional Linux package:
-/// `swc-linux-x64-musl` is useless with glibc, and it alone takes 150 MB.
-priv fn libc_rules(entry: std.json.Value, path: str) -> Vec<str> {
-    let rules = texts(entry, "libc")
-    if rules.is_empty() && flag(entry, "optional") && texts(entry, "os").contains("linux") {
-        for part in path.split("-") {
-            if part.starts_with("musl") || part == "linuxmusl" { rules.push("musl") }
-            if part.starts_with("gnu") { rules.push("glibc") }
+/// Something the projects ask for that only works with packages inside the project, or "". Turbopack,
+/// which Next offers since 15 and uses by default later, refuses files outside it, and Metro does
+/// not look there.
+pub fn needs_local(source: str) -> str {
+    for line in source.split("\n") {
+        if line.starts_with("package ") { break }
+        let words = line.trim().split(" ")
+        if !line.starts_with("  ") || words.len() < 3 { continue }
+        if words[1] == "metro" || words[1] == "react-native" || words[1] == "expo" { return words[1].clone() }
+        if words[1] == "next" {
+            let major: Option<u64> = try std.num.parse_u64(words[2].split(".")[0])
+            if (major ?? 0) >= 15 { return "next" }
         }
     }
-    rules
-}
-
-priv fn add_entry(mut plan: Plan, path: str, entry: std.json.Value, platform: Platform, wanted: Set<str>) fails { Error } {
-    // "" is the project itself and other bare folders are workspaces: neither is downloaded.
-    if !path.starts_with("node_modules/") {
-        if path.is_empty() || is_safe_path(path) && !path.contains("node_modules/") {
-            plan.projects.push(Project { path: path.clone(), wants: wants(entry) })
-            return
-        }
-        fail Error { message: "pmblood does not support dependencies nested in a workspace yet: $path" }
-    }
-    if !is_package_path(path) { fail Error { message: "unsafe package path in package-lock.json: $path" } }
-    if flag(entry, "link") {
-        let target = text(entry, "resolved")
-        if !is_safe_path(target) { fail Error { message: "$path links outside the project" } }
-        plan.links.push(Link { path: path.clone(), target: move target })
-        return
-    }
-    // A bundled package comes inside its parent's tarball.
-    if flag(entry, "inBundle") { return }
-    let fits = admits(texts(entry, "os"), platform.os)
-        && admits(texts(entry, "cpu"), platform.cpu)
-        && admits(libc_rules(entry, path), platform.libc)
-    if !fits {
-        if flag(entry, "optional") {
-            plan.skipped += 1
-            return
-        }
-        fail Error { message: "$path does not support ${platform.os} ${platform.cpu} ${platform.libc}" }
-    }
-    let url = text(entry, "resolved")
-    if !is_safe_url(url) {
-        fail Error { message: "$path is not an https tarball; pmblood does not support git or file dependencies yet" }
-    }
-    let alias = text(entry, "name")
-    let name = if alias.is_empty() { package_name(path) } else { alias.clone() }
-    let version = text(entry, "version")
-    if !is_safe_path(name) || !is_plain(version) { fail Error { message: "$path has an unsafe name or version" } }
-    let .Some(sha512) = sha512_hex(text(entry, "integrity")) else {
-        fail Error { message: "$path has no sha512 integrity, so pmblood will not install it" }
-    }
-    plan.packages.push(Package {
-        path: path.clone(),
-        url: move url,
-        sha512: move sha512,
-        bins: bins_of(entry, path)?,
-        has_scripts: flag(entry, "hasInstallScript"),
-        native: !texts(entry, "os").is_empty() || !texts(entry, "cpu").is_empty(),
-        direct: wanted.contains(path),
-        dev: flag(entry, "dev"),
-        name: move name,
-        version: move version,
-    })
+    ""
 }

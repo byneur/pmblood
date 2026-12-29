@@ -1,0 +1,120 @@
+namespace pmblood.npm
+
+priv fn linux() -> pmblood.lock.Platform { pmblood.lock.Platform { os: "linux", cpu: "x64", libc: "glibc" } }
+
+priv fn hash() -> str {
+    // SHA-512 of the empty string.
+    "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="
+}
+
+/// An entry for a package at `path` in npm's lockfile, with `more` fields.
+priv fn entry(path: str, version: str, more: str) -> str {
+    let name = package_name(path)
+    let rest = if more.is_empty() { "" } else { ",$more" }
+    "\"$path\":{\"version\":\"$version\",\"resolved\":\"${pmblood.lock.default_url(name, version)}\",\"integrity\":\"${hash()}\"$rest}"
+}
+
+/// npm's lockfile for a project with these `dependencies`.
+priv fn doc(asks: str, entries: str) -> str {
+    let more = if entries.is_empty() { "" } else { ",$entries" }
+    "{\"lockfileVersion\":3,\"packages\":{\"\":{\"dependencies\":{$asks}}$more}}"
+}
+
+/// What `source` becomes, without the hashes.
+priv fn shown(source: str) -> str {
+    let written = try { pmblood.lock.write(read(source)?) } catch { pmblood.lock.Error { message } => return message }
+    let out: Vec<str> = []
+    for line in written.split("\n") { if !line.starts_with("  sha512 ") && !line.is_empty() { out.push(line.trim().clone()) } }
+    std.text.join(out[1..out.len()].to_vec(), "; ")
+}
+
+/// How many packages stay and how many are skipped on `platform`.
+priv fn chosen(source: str, platform: pmblood.lock.Platform) -> str fails { pmblood.lock.Error } {
+    let lock = read(source)?
+    let plan = pmblood.graph.plan(lock, platform, false)?
+    let names: Vec<str> = []
+    for mount in plan.mounts { names.push(lock.packages[mount.package].name.clone()) }
+    "${std.text.join(names, " ")} -${plan.skipped}"
+}
+
+test "each package keeps the version that Node would find" {
+    let source = doc("\"a\":\"^1\",\"b\":\"^2\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"b\":\"^1\"}")},${entry("node_modules/a/node_modules/b", "1.5.0", "")},${entry("node_modules/b", "2.0.0", "")}")
+    assert shown(source) == "project .; needs a 1.0.0 ^1; needs b 2.0.0 ^2; package a 1.0.0; needs b 1.5.0; package b 1.5.0; package b 2.0.0"
+}
+
+test "a version in several folders is one package if it uses the same, and two if not" {
+    let same = doc("\"a\":\"1\",\"c\":\"1\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"x\":\"1\"}")},${entry("node_modules/a/node_modules/x", "1.0.0", "")},${entry("node_modules/c", "1.0.0", "\"dependencies\":{\"x\":\"1\"}")},${entry("node_modules/c/node_modules/x", "1.0.0", "")}")
+    assert read(same)?.packages.len() == 3
+    // Each `x` finds another `y`.
+    let other = doc("\"a\":\"1\",\"x\":\"1\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"x\":\"1\",\"y\":\"2\"}")},${entry("node_modules/a/node_modules/x", "1.0.0", "\"dependencies\":{\"y\":\"*\"}")},${entry("node_modules/a/node_modules/y", "2.0.0", "")},${entry("node_modules/x", "1.0.0", "\"dependencies\":{\"y\":\"*\"}")},${entry("node_modules/y", "1.0.0", "")}")
+    assert shown(other).contains("package x 1.0.0; needs y 2.0.0; package x 1.0.0#2; needs y 1.0.0")
+}
+
+test "optional peers are used only if something else brings them" {
+    let peer = "\"peerDependencies\":{\"p\":\"1\"},\"peerDependenciesMeta\":{\"p\":{\"optional\":true},\"q\":{\"optional\":true}}"
+    let source = doc("\"a\":\"1\"", "${entry("node_modules/a", "1.0.0", peer)},${entry("node_modules/p", "1.0.0", "\"dev\":true")},${entry("node_modules/q", "1.0.0", "\"dev\":true")}")
+    assert shown(source).contains("package a 1.0.0; if-present p 1.0.0; if-present q 1.0.0")
+    assert chosen(source, linux())? == "a -0"
+}
+
+test "aliases keep the name that the code asks for" {
+    let source = doc("\"old\":\"npm:real@1\"", "\"node_modules/old\":{\"name\":\"real\",\"version\":\"1.0.0\",\"resolved\":\"https://registry.npmjs.org/real/-/real-1.0.0.tgz\",\"integrity\":\"${hash()}\"}")
+    assert shown(source) == "project .; needs old real@1.0.0 npm:real@1; package real 1.0.0"
+}
+
+test "what a bundled package needs from outside goes next to its owner" {
+    let source = doc("\"a\":\"1\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"in\":\"1\"}")},\"node_modules/a/node_modules/in\":{\"inBundle\":true,\"dependencies\":{\"out\":\"1\"}},${entry("node_modules/out", "1.0.0", "")}")
+    assert shown(source) == "project .; needs a 1.0.0 1; package a 1.0.0; needs out 1.0.0; package out 1.0.0"
+}
+
+test "workspaces have their own dependencies and links to each other" {
+    let source = "{\"lockfileVersion\":3,\"packages\":{\"\":{},\"packages/ui\":{\"dependencies\":{\"x\":\"1\"}},\"packages/app\":{\"devDependencies\":{\"ui\":\"*\"}},\"node_modules/ui\":{\"link\":true,\"resolved\":\"packages/ui\"},${entry("node_modules/x", "2.0.0", "")},${entry("packages/ui/node_modules/x", "1.0.0", "")}}}"
+    assert shown(source).starts_with("project .; workspace ui ./packages/ui; project packages/ui; needs x 1.0.0 1; project packages/app; dev ui ./packages/ui *;")
+}
+
+test "platform rules decide which packages stay" {
+    let mac = entry("node_modules/m", "1.0.0", "\"optional\":true,\"os\":[\"darwin\"]")
+    let source = "{\"lockfileVersion\":3,\"packages\":{\"\":{\"optionalDependencies\":{\"m\":\"1\"}},$mac}}"
+    assert chosen(source, linux())? == " -1"
+    assert chosen(source, pmblood.lock.Platform { os: "darwin", cpu: "arm64", libc: "" })? == "m -0"
+}
+
+test "musl builds are recognised however their name spells it" {
+    let more = "\"optional\":true,\"os\":[\"linux\"]"
+    for name in ["@next/swc-linux-x64-musl", "@img/sharp-linuxmusl-x64", "@oven/bun-linux-x64-musl-baseline", "a-linux-arm-musleabihf"] {
+        let source = "{\"lockfileVersion\":3,\"packages\":{\"\":{\"optionalDependencies\":{\"$name\":\"1\"}},${entry("node_modules/$name", "1.0.0", more)}}}"
+        assert chosen(source, linux())? == " -1"
+        assert chosen(source, pmblood.lock.Platform { os: "linux", cpu: "x64", libc: "musl" })? == "$name -0"
+        // A package that is not optional is always installed, whatever its name.
+        assert chosen(source.replace("\"optional\":true,", ""), linux())? == "$name -0"
+    }
+}
+
+test "what only a skipped package needs is skipped too" {
+    let source = "{\"lockfileVersion\":3,\"packages\":{\"\":{\"optionalDependencies\":{\"wasm\":\"1\",\"kept\":\"1\"}},${entry("node_modules/wasm", "1.0.0", "\"optional\":true,\"cpu\":[\"wasm32\"],\"dependencies\":{\"orphan\":\"1\",\"shared\":\"1\"}")},${entry("node_modules/kept", "1.0.0", "\"dependencies\":{\"shared\":\"1\"}")},${entry("node_modules/shared", "1.0.0", "")},${entry("node_modules/orphan", "1.0.0", "")}}}"
+    assert chosen(source, linux())? == "kept shared -2"
+}
+
+test "package paths are chains of node_modules" {
+    assert is_package_path("node_modules/a")
+    assert is_package_path("node_modules/@s/a/node_modules/b")
+    assert is_package_path("packages/ui/node_modules/b")
+    for path in ["node_modules", "node_modules/@s", "node_modules/a/b", "node_modules/.bin", "node_modules/../../x", "../node_modules/a"] {
+        assert !is_package_path(path)
+    }
+}
+
+test "hostile or unsupported lockfiles are refused" {
+    assert shown("{") == "package-lock.json is not valid JSON"
+    assert shown("{\"lockfileVersion\":1}").contains("lockfileVersion 2 or 3")
+    assert shown(doc("", "\"node_modules/../../x\":{}")).contains("unsafe package path")
+    assert shown(doc("", "\"../x\":{}")).contains("outside this one")
+    assert shown(doc("", "\"node_modules/a\":{\"resolved\":\"git+ssh://x\"}")).contains("not an https tarball")
+    assert shown(doc("", "\"node_modules/a\":{\"version\":\"1.0.0\",\"resolved\":\"https://r/a.tgz\"}")).contains("no sha512")
+    assert shown(doc("", "\"node_modules/a\":{\"link\":true,\"resolved\":\"../x\"}")).contains("outside the project")
+    assert shown(doc("", entry("node_modules/a", "1.0.0", "\"bin\":{\"../x\":\"a.js\"}"))).contains("unsafe bin")
+    assert shown(doc("", entry("node_modules/a", "1/../../x", ""))).contains("unsafe name or version")
+    assert shown(doc("", "\"node_modules/a\":{\"version\":\"1\\u001b[2J\",\"resolved\":\"https://r/a.tgz\"}")).contains("unsafe name or version")
+    assert shown(doc("\"b\":\"1\"", "")).contains("has no b, which package.json asks for")
+    assert shown(doc("\"a\":\"1\"", entry("node_modules/a", "1.0.0", "\"dependencies\":{\"b\":\"1\"}"))).contains("has no b, which node_modules/a needs")
+}

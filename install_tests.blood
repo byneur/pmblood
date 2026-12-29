@@ -27,3 +27,22 @@ test "links climb to the project folder" {
     assert climb("node_modules/a") == "../"
     assert climb("node_modules/@s/a") == "../../"
 }
+
+test "if one workspace cannot be swapped, all of them go back" {
+    provide { std.sys.MemFs } {
+        for path in ["/app/node_modules", "/app/ui/node_modules", "/app/staged/0"] { std.sys.Fs.make_dir_all(path)? }
+        std.sys.write_text("/app/node_modules/x", "old")?
+        std.sys.write_text("/app/ui/node_modules/x", "old")?
+        std.sys.Fs.make_dir_all("/app/staged/1")?
+        std.sys.write_text("/app/staged/1/x", "new")?
+        let folders: Vec<pmblood.graph.Folder> = [
+            pmblood.graph.Folder { path: "", links: [], workspaces: [] },
+            pmblood.graph.Folder { path: "ui", links: [], workspaces: [] },
+        ]
+        // The main one goes last, and here it is missing.
+        std.sys.Fs.remove_tree("/app/staged/0")?
+        let swapped: Option<()> = try swap("/app/staged", "/app", folders)
+        assert swapped is .None
+        for path in ["/app/node_modules/x", "/app/ui/node_modules/x"] { assert std.sys.Fs.read_text(path)? == "old" }
+    }
+}

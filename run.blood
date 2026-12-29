@@ -1,4 +1,4 @@
-/// `pmblood run` and `pmblood exec`, and the commands that let npm choose versions.
+/// `pmblood run`, `exec` and `rebuild`, and the commands that let npm choose versions.
 namespace pmblood.run
 
 /// The scripts in package.json, one on each line.
@@ -43,7 +43,7 @@ priv fn scripts(dir: str) -> Vec<Script> needs { std.sys.Fs } fails { pmblood.Er
     if doc.get_view("scripts") is .Some(found) {
         match found {
             .Object { keys, values } => for i in 0..keys.len() {
-                out.push(Script { name: keys.get(i).clone(), command: pmblood.lock.text_of(values.get(i)) })
+                out.push(Script { name: keys.get(i).clone(), command: pmblood.npm.text_of(values.get(i)) })
             },
             _ => (),
         }
@@ -110,4 +110,99 @@ pub fn npm(dir: str, args: Vec<str>, now: bool)
         std.sys.IoError { .. } => fail pmblood.Error { message: "could not run npm, which chooses the versions for this command" },
     }
     if !(done.status is .Code(0)) { fail pmblood.Error { message: "npm could not do it; nothing was installed" } }
+}
+
+/// Written next to a package whose install scripts have run, so `pmblood verify` knows that its
+/// files are not the ones that were downloaded.
+pub const BUILT: str = "built"
+
+/// Runs the install scripts of the packages called `names`, and only those. What they build stays
+/// in the store for every project that uses the same package with the same dependencies.
+pub fn rebuild(dir: str, names: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let here = std.sys.Fs.resolve(dir)?
+    let (source, _) = pmblood.install.find_lock(here, false)?
+    let platform = pmblood.install.host()?
+    let (lock, plan) = try {
+        let lock = pmblood.lock.read(source)?
+        let plan = pmblood.graph.plan(lock, platform, false)?
+        (move lock, move plan)
+    } catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
+    let root = pmblood.install.store_root()?
+    let guard = pmblood.install.hold(root, .Shared)?
+    defer { let _ = try std.sys.Fs.close(move guard) }
+    let local = "$here/node_modules/${pmblood.install.LOCAL}"
+    let links = if std.sys.Fs.exists(local)? { local } else { "$root/links" }
+    for name in names {
+        let found = false
+        for mount in plan.mounts {
+            let p = lock.packages[mount.package]
+            if p.name != name { continue }
+            found = true
+            let place = "$links/${mount.id}"
+            if !std.sys.Fs.exists(place)? { fail pmblood.Error { message: "$name is not installed; run: pmblood install" } }
+            let commands: Vec<(str, str)> = []
+            for link in mount.links {
+                for bin in lock.packages[plan.mounts[link.to].package].bins { commands.push((bin.name.clone(), "../${link.name}/${bin.target}")) }
+            }
+            own(place, name, commands)?
+            run_install_scripts("$place/node_modules/$name", name)?
+        }
+        if !found { fail pmblood.Error { message: "this project does not use ${pmblood.lock.printable(name)}" } }
+    }
+}
+
+/// Gives a package its own copy of its files, because a script may change them and the store's are
+/// shared, and the commands of what it uses.
+priv fn own(place: str, name: str, commands: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$place/$BUILT")? { return }
+    std.sys.Fs.make_dir_all("$place/node_modules/.bin")?
+    for (command, target) in commands {
+        std.sys.Fs.symlink(target, "$place/node_modules/.bin/$command") catch { e => if !(e.kind is .Exists) { fail e } }
+    }
+    let folders: Vec<str> = ["$place/node_modules/$name"]
+    let next: u64 = 0
+    while next < folders.len() {
+        let folder: str = folders[next].clone()
+        next += 1
+        for entry in std.sys.Fs.list(folder)? {
+            let path = "$folder/${entry.name}"
+            if entry.kind is .Dir { folders.push(path.clone()) }
+            if !(entry.kind is .File) { continue }
+            let _ = std.sys.Fs.copy_file_with(path, "$path.pmblood", std.sys.CopyOptions {})?
+            std.sys.Fs.rename("$path.pmblood", path)?
+        }
+    }
+    pmblood.install.quick_write("$place/$BUILT", "")?
+}
+
+/// npm puts the package's commands and node-gyp within reach, and here that is all it does.
+priv fn run_install_scripts(package: str, name: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { pmblood.Error }
+{
+    let found = scripts(package)?
+    let ran = false
+    for event in ["preinstall", "install", "postinstall"] {
+        let command = command_of(found, event) ?? ""
+        // npm's rule for packages with C++ code and no script.
+        if event == "install" && command.is_empty() && command_of(found, "preinstall") is .None && (std.sys.Fs.exists("$package/binding.gyp") ?? false) {
+            command = "node-gyp rebuild"
+        }
+        if command.is_empty() { continue }
+        ran = true
+        std.sys.Stdio.eprintln("$name $event: ${pmblood.lock.printable(command)}")
+        let cmd = std.sys.command("npm")
+        cmd.cwd = package.clone()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        for arg in ["exec", "--yes=false", "--call", command] { cmd.args.push(arg.clone()) }
+        let done = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail pmblood.Error { message: "could not run npm, which runs the scripts" },
+        }
+        if !(done.status is .Code(0)) { fail pmblood.Error { message: "the $event script of $name failed" } }
+    }
+    if !ran { std.sys.Stdio.eprintln("$name has no install scripts") }
 }

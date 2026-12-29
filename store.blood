@@ -1,8 +1,18 @@
-/// The global store: every package version unpacked once, named by the SHA-512 of its tarball.
-/// Next to each package is an index of its folders and files, so installing never lists a folder.
+/// The global store. In `v2`, every package version unpacked once, named by the SHA-512 of its
+/// tarball, with an index of its folders and files, so nothing here ever lists a folder. In
+/// `links`, those same files again, as hard links, next to links to the packages they use.
 namespace pmblood.store
 
-/// One package version: a tarball to fetch, check and unpack, and the places to install it.
+/// A package to set up, with what it uses at hand.
+pub struct Place {
+    /// See `pmblood.graph.Mount.id`.
+    pub id: str
+    pub name: str
+    /// Links to make in its `node_modules`: where, and what each one leads to.
+    pub links: Vec<(str, str)>
+}
+
+/// One package version: a tarball to fetch, check and unpack, and the places to set it up.
 pub struct Job {
     pub label: str
     pub url: str
@@ -11,8 +21,8 @@ pub struct Job {
     pub executables: Vec<str>
     pub native: bool
     pub direct: bool
-    /// Paths such as `node_modules/a`. One version can be in several.
-    pub places: Vec<str>
+    /// One version can be in several, if they use other versions of something.
+    pub places: Vec<Place>
     /// The size of its index, once it is in the store: how much work it is to install.
     pub size: u64 = 0
     /// 1 once curl has written the whole tarball.
@@ -27,8 +37,10 @@ pub struct Site {
     pub root: str
     /// For downloads and half-made packages; on the same disk as the store.
     pub tmp: str
-    /// Where the new `node_modules` is being built.
-    pub staged: str
+    /// Where packages are set up, and where each one goes with one rename when it is complete. They
+    /// are the same if nobody sees them until the whole install is done.
+    pub made: str
+    pub links: str
 }
 
 /// What one thread leaves behind: the first problem, or "", and the jobs to try again.
@@ -281,14 +293,14 @@ priv fn finish(site: Site, n: u64, job: Job, index: std.bytes.Bytes)
     pmblood.posix.close(fd)
     written?
     std.sys.Fs.rename("$tmp/$n.index", index_path(root, job.sha512))?
-    for place in job.places { link_package(site, job.sha512, index.view_of(), place)? }
+    for place in job.places { set_up(site, job.sha512, index.view_of(), place)? }
 }
 
 /// Installs a package the store already has. Returns what went wrong, or "".
 pub fn install_stored(site: Site, job: Job) -> str needs { std.sys.Fs, pmblood.posix.Posix } {
     try {
         let index = std.sys.Fs.read(index_path(site.root, job.sha512))?
-        for place in job.places { link_package(site, job.sha512, index.view_of(), place)? }
+        for place in job.places { set_up(site, job.sha512, index.view_of(), place)? }
         ""
     } catch {
         std.sys.IoError { path, kind } => explain(job, pmblood.Error { message: "$path: $kind" }),
@@ -392,7 +404,7 @@ priv fn unpack(job: Job, staged: str, split: bool, next: (mut std.bytes.Bytes) -
     }
     reader.expect_end() catch { _ => fail damaged() }
     if sha512 != job.sha512 {
-        fail pmblood.Error { message: "the download does not match the integrity in package-lock.json" }
+        fail pmblood.Error { message: "the download does not match the sha512 in pmblood.lock" }
     }
     if out.files.is_empty() { fail pmblood.Error { message: "the tarball has no files" } }
     let index = std.bytes.Bytes.with_capacity(out.dirs.len() + out.files.len())
@@ -455,20 +467,48 @@ priv fn open_entry(job: Job, h: tar.Header, mut out: Output) needs { pmblood.pos
     }
 }
 
-/// Recreates a package at `path`: makes its folders and hard-links its files, which take no space.
-priv fn link_package(site: Site, sha512: str, bytes: [u8], path: str)
+/// Puts a package next to links to what it uses. What they lead to may not be there yet, but an
+/// install looks for every package it needs, so none ends before they all are.
+priv fn set_up(site: Site, sha512: str, bytes: [u8], place: Place)
     needs { std.sys.Fs, pmblood.posix.Posix }
     fails { std.sys.IoError, std.os.Errno }
 {
-    let to = "${site.staged}/$path"
-    let place = pmblood.posix.c_path(to)
-    pmblood.posix.make_dir(std.os.AT_FDCWD, place.view_of()) catch {
-        // A scope folder, or a parent package that another thread has not reached yet.
-        _ => std.sys.Fs.make_dir_all(to)?,
+    let made = "${site.made}/${place.id}"
+    make_dir(made)?
+    make_dir("$made/node_modules")?
+    make_parent("$made/node_modules", place.name)?
+    make_dir("$made/node_modules/${place.name}")?
+    link_files(site, sha512, bytes, "$made/node_modules/${place.name}")?
+    for (path, target) in place.links {
+        make_parent("$made/node_modules", path)?
+        std.sys.Fs.symlink(target, "$made/node_modules/$path")?
     }
+    if site.made == site.links { return }
+    let final = "${site.links}/${place.id}"
+    std.sys.Fs.rename(made, final) catch {
+        // Another pmblood set up the same package first.
+        e => if !std.sys.Fs.exists(final)? { fail e },
+    }
+}
+
+priv fn make_dir(path: str) needs { pmblood.posix.Posix } fails { std.os.Errno } {
+    pmblood.posix.make_dir(std.os.AT_FDCWD, pmblood.posix.c_path(path).view_of())?
+}
+
+/// Makes the folders above `path` in `dir`: a scope, for example.
+priv fn make_parent(dir: str, path: str) needs { pmblood.posix.Posix } fails { std.os.Errno } {
+    for i in 0..path.len() { if path.byte(i) == '/' { make_dir("$dir/${path[0..i]}")? } }
+}
+
+/// Recreates a package in the folder `to`: makes its folders and hard-links its files, which take
+/// no space.
+priv fn link_files(site: Site, sha512: str, bytes: [u8], to: str)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { std.sys.IoError, std.os.Errno }
+{
     let from_dir = pmblood.posix.open_dir(pmblood.posix.c_path(entry_path(site.root, sha512)).view_of())?
     defer pmblood.posix.close(from_dir)
-    let to_dir = pmblood.posix.open_dir(place.view_of())?
+    let to_dir = pmblood.posix.open_dir(pmblood.posix.c_path(to).view_of())?
     defer pmblood.posix.close(to_dir)
     let start: u64 = 0
     for i in 0..bytes.len() {

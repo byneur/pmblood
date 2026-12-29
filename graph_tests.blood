@@ -1,0 +1,76 @@
+namespace pmblood.graph
+
+const EMPTY: str = "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="
+
+priv fn linux() -> pmblood.lock.Platform { pmblood.lock.Platform { os: "linux", cpu: "x64", libc: "glibc" } }
+
+/// The plan for a project that wants `a`, with these packages: `a:b,c b:a c:` means that `a` uses
+/// `b` and `c`, and `b` uses `a`. All are 1.0.0.
+priv fn plan_of(packages: str) -> Plan fails { pmblood.lock.Error } {
+    let source = "pmblood.lock 1\n\nproject .\n  needs a 1.0.0 1\n"
+    for package in packages.split(" ") {
+        let parts = package.split(":")
+        source.push("\npackage ${parts[0]} 1.0.0\n  sha512 $EMPTY\n")
+        for used in parts[1].split(",") { if !used.is_empty() { source.push("  needs $used 1.0.0\n") } }
+    }
+    plan(pmblood.lock.read(source)?, linux(), false)?
+}
+
+priv fn id(packages: str, name: str) -> str fails { pmblood.lock.Error } {
+    for mount in plan_of(packages)?.mounts { if mount.id.starts_with("$name@") { return mount.id.clone() } }
+    ""
+}
+
+test "platform rules follow npm" {
+    assert admits([], "linux")
+    assert admits(["linux", "darwin"], "linux")
+    assert !admits(["darwin"], "linux")
+    assert !admits(["!linux"], "linux")
+    assert admits(["!win32"], "linux")
+}
+
+test "a package has one name in the store whatever the project around it" {
+    assert id("a:b b:c c:", "b")? == id("a:c,b,d b:c c: d:", "b")?
+    assert id("a:b b:c c:", "a")? != id("a:c,b,d b:c c: d:", "a")?
+}
+
+test "a change deep down changes the name of all that lead to it, and of nothing else" {
+    let before = "a:b,e b:c c: d: e:"
+    let after = "a:b,e b:c c:d d: e:"
+    for name in ["a", "b", "c"] { assert id(before, name)? != id(after, name)? }
+    assert id(before, "e")? == id(after, "e")?
+}
+
+test "packages that use each other have names that do not depend on where the search starts" {
+    let one = "a:b,x b:c c:b,d d: x:"
+    let two = "a:c c:d,b b:c d:"
+    for name in ["b", "c", "d"] { assert id(one, name)? == id(two, name)? }
+    // What the loop leads to counts for everyone in it.
+    for name in ["b", "c"] { assert id("a:b b:c c:b,d d:", name)? != id("a:b b:c c:b", name)? }
+    assert id("a:a", "a")? != id("a:", "a")?
+}
+
+test "a very long chain does not run out of stack" {
+    let packages: Vec<str> = ["a:p0"]
+    for i in 0..20000 { packages.push("p$i:p${i + 1}") }
+    packages.push("p20000:a")
+    let source = std.text.join(packages, " ")
+    // They are one group, and naming a member walks through all of it, so ask for a chain instead.
+    assert plan_of(source.replace("p20000:a", "p20000:"))?.mounts.len() == 20002
+}
+
+test "something that needs an unsupported package is left out, or refused if the project asks for it" {
+    let source = "pmblood.lock 1\n\nproject .\n  optional a 1.0.0 1\n\npackage a 1.0.0\n  sha512 $EMPTY\n  needs b 1.0.0\n\npackage b 1.0.0\n  sha512 $EMPTY\n  os darwin\n"
+    let chosen = plan(pmblood.lock.read(source)?, linux(), false)?
+    assert chosen.mounts.len() == 0 && chosen.skipped == 2
+    let refused: str = try { let _ = plan(pmblood.lock.read(source.replace("optional a", "needs a"))?, linux(), false)?; "" } catch { pmblood.lock.Error { message } => message }
+    assert refused == "a does not support linux x64 glibc"
+}
+
+test "production leaves out what is only for development" {
+    let source = "pmblood.lock 1\n\nproject .\n  needs a 1.0.0 1\n  dev b 1.0.0 1\n\npackage a 1.0.0\n  sha512 $EMPTY\n  if-present b 1.0.0\n  needs c 1.0.0\n\npackage b 1.0.0\n  sha512 $EMPTY\n  needs c 1.0.0\n\npackage c 1.0.0\n  sha512 $EMPTY\n"
+    let lock = pmblood.lock.read(source)?
+    assert plan(lock, linux(), false)?.mounts.len() == 3
+    let prod = plan(lock, linux(), true)?
+    assert prod.mounts.len() == 2 && prod.mounts[0].links.len() == 1 && prod.folders[0].links.len() == 1
+}

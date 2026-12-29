@@ -1,0 +1,236 @@
+/// Works out what to install from a lockfile: the packages this machine needs, the name of each one
+/// in the store, and the links that every project gets.
+namespace pmblood.graph
+
+/// A link in a `node_modules`: `name` leads to the package `to`, a place in `Plan.mounts`.
+pub struct Link {
+    pub name: str
+    pub to: u64
+}
+
+/// A package set up in the store next to links to what it uses, ready for any project.
+pub struct Mount {
+    /// Its folder in the store. It says exactly which versions of everything the package gets, all
+    /// the way down, so two projects share it only when both would have built the same.
+    pub id: str
+    /// Its place in `Lock.packages`.
+    pub package: u64
+    pub links: Vec<Link>
+}
+
+/// The `node_modules` of a project or of one of its workspaces.
+pub struct Folder {
+    pub path: str
+    pub links: Vec<Link>
+    /// Links to other workspaces: the name, then the folder.
+    pub workspaces: Vec<(str, str)>
+}
+
+pub struct Plan {
+    pub mounts: Vec<Mount>
+    pub folders: Vec<Folder>
+    /// Optional packages left out because they are for another platform.
+    pub skipped: u64
+}
+
+/// npm's rule for `os`, `cpu` and `libc`: `!x` excludes, and any plain name makes the list exclusive.
+pub fn admits(rules: Vec<str>, value: str) -> bool {
+    let listed = false
+    let matched = false
+    for rule in rules {
+        if rule.starts_with("!") {
+            if rule[1..rule.len()] == value { return false }
+        } else {
+            listed = true
+            if rule == value || rule == "any" { matched = true }
+        }
+    }
+    !listed || matched
+}
+
+/// Chooses what `platform` needs, without what is only for development if `prod`.
+pub fn plan(lock: pmblood.lock.Lock, platform: pmblood.lock.Platform, prod: bool) -> Plan fails { pmblood.lock.Error } {
+    let fits: Vec<bool> = []
+    for p in lock.packages { fits.push(admits(p.os, platform.os) && admits(p.cpu, platform.cpu) && admits(p.libc, platform.libc)) }
+    // A package is no use without something it needs.
+    let changed = fits.contains(false)
+    while changed {
+        changed = false
+        for i in 0..lock.packages.len() {
+            if !fits[i] { continue }
+            for edge in lock.packages[i].uses {
+                if edge.kind == .Needs && !fits[edge.to] {
+                    fits[i] = false
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    let used = reach(lock, prod, .Some(fits))
+    let everything = reach(lock, prod, .None)
+
+    let out = Plan { mounts: [], folders: [], skipped: 0 }
+    // Where each package is in `mounts`.
+    let place: Vec<u64> = []
+    for i in 0..lock.packages.len() {
+        place.push(out.mounts.len())
+        if used[i] {
+            out.mounts.push(Mount { id: "", package: i, links: [] })
+        } else if everything[i] {
+            out.skipped += 1
+        }
+    }
+    for m in 0..out.mounts.len() {
+        for edge in lock.packages[out.mounts[m].package].uses {
+            if used[edge.to] { out.mounts[m].links.push(Link { name: edge.name.clone(), to: place[edge.to] }) }
+        }
+    }
+    for project in lock.projects {
+        let folder = Folder { path: project.path.clone(), links: [], workspaces: [] }
+        for want in project.wants {
+            if prod && want.kind == .Dev { continue }
+            match want.to {
+                .Package(n) => {
+                    if used[n] {
+                        folder.links.push(Link { name: want.name.clone(), to: place[n] })
+                    } else if want.kind != .Optional && want.kind != .IfPresent {
+                        fail pmblood.lock.Error { message: "${want.name} does not support ${platform.os} ${platform.cpu} ${platform.libc}" }
+                    }
+                },
+                .Folder(path) => folder.workspaces.push((want.name.clone(), path.clone())),
+                .Nothing => (),
+            }
+        }
+        out.folders.push(move folder)
+    }
+    name_mounts(mut out, lock)
+    out
+}
+
+/// Which packages the projects lead to, only through those that fit if `fits` says which.
+priv fn reach(lock: pmblood.lock.Lock, prod: bool, fits: Option<Vec<bool>>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..lock.packages.len() { out.push(false) }
+    let queue: Vec<u64> = []
+    for project in lock.projects {
+        for want in project.wants {
+            if prod && want.kind == .Dev || want.kind == .IfPresent { continue }
+            if want.to is .Package(n) { visit(n, fits, mut out, mut queue) }
+        }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        for edge in lock.packages[queue[next]].uses { if edge.kind != .IfPresent { visit(edge.to, fits, mut out, mut queue) } }
+        next += 1
+    }
+    out
+}
+
+priv fn visit(n: u64, fits: Option<Vec<bool>>, mut seen: Vec<bool>, mut queue: Vec<u64>) {
+    if seen[n] { return }
+    if fits is .Some(only) && !only[n] { return }
+    seen[n] = true
+    queue.push(n)
+}
+
+/// Tarjan's search for loops, with its own stack: a hostile lockfile could make a very long chain.
+priv struct Search {
+    /// When each mount was first seen, from 1, or 0.
+    order: Vec<u64>
+    /// The oldest mount each one leads back to.
+    low: Vec<u64>
+    open: Vec<bool>
+    waiting: Vec<u64>
+    seen: u64 = 0
+}
+
+/// Gives every mount its name. A name is made from the names of what the package uses, so those
+/// come first. Packages that use each other, which npm allows, are named as a group.
+priv fn name_mounts(mut plan: Plan, lock: pmblood.lock.Lock) {
+    let search = Search { order: [], low: [], open: [], waiting: [] }
+    for _ in 0..plan.mounts.len() {
+        search.order.push(0)
+        search.low.push(0)
+        search.open.push(false)
+    }
+    for start in 0..plan.mounts.len() {
+        if search.order[start] > 0 { continue }
+        // The path being followed: a mount and how many of its links are done.
+        let path: Vec<(u64, u64)> = [(start, 0)]
+        begin(mut search, start)
+        while !path.is_empty() {
+            let (at, done) = path[path.len() - 1]
+            if done < plan.mounts[at].links.len() {
+                path[path.len() - 1] = (at, done + 1)
+                let to = plan.mounts[at].links[done].to
+                if search.order[to] == 0 {
+                    begin(mut search, to)
+                    path.push((to, 0))
+                } else if search.open[to] {
+                    search.low[at] = std.num.min(search.low[at], search.order[to])
+                }
+                continue
+            }
+            path.truncate(path.len() - 1)
+            if !path.is_empty() {
+                let (above, _) = path[path.len() - 1]
+                search.low[above] = std.num.min(search.low[above], search.low[at])
+            }
+            if search.low[at] != search.order[at] { continue }
+            // `at` and what is waiting after it lead to each other.
+            let from = search.waiting.len()
+            loop {
+                from -= 1
+                if search.waiting[from] == at { break }
+            }
+            let group: Vec<u64> = search.waiting[from..search.waiting.len()].to_vec()
+            search.waiting.truncate(from)
+            let ids: Vec<str> = []
+            for m in group { ids.push(id_of(plan, lock, m)) }
+            for i in 0..group.len() {
+                plan.mounts[group[i]].id = ids[i].clone()
+                search.open[group[i]] = false
+            }
+        }
+    }
+}
+
+priv fn begin(mut search: Search, m: u64) {
+    search.seen += 1
+    search.order[m] = search.seen
+    search.low[m] = search.seen
+    search.open[m] = true
+    search.waiting.push(m)
+}
+
+/// `react-dom@18.3.1-`, part of the tarball's hash, `-` and a hash of everything the package gets.
+/// That is the names of what it uses. Inside its own group, where there are no names yet, it is
+/// what a walk from the package finds, and in which order.
+priv fn id_of(plan: Plan, lock: pmblood.lock.Lock, m: u64) -> str {
+    let sha = std.crypto.Sha512.new()
+    let walk: Vec<u64> = [m]
+    let next: u64 = 0
+    while next < walk.len() {
+        let mount = plan.mounts[walk[next]]
+        let p = lock.packages[mount.package]
+        next += 1
+        let line = "package ${p.name} ${p.version} ${p.sha512}\n"
+        for link in mount.links {
+            let known = plan.mounts[link.to].id.clone()
+            if known.is_empty() {
+                // It is in the group: everything else has a name.
+                if !walk.contains(link.to) { walk.push(link.to) }
+                known = "#${walk.find_index { w => w == link.to } ?? 0}"
+            }
+            line.push("${link.name} $known\n")
+        }
+        sha.update(std.bytes.of_str(line).view_of())
+    }
+    let digest: Vec<u8> = []
+    for b in sha.finish() { digest.push(b) }
+    let p = lock.packages[plan.mounts[m].package]
+    let shown = "${p.name.replace("/", "+")}@${p.version}"
+    if shown.len() > 190 { shown = shown[0..190].clone() }
+    "$shown-${p.sha512[0..16]}-${std.text.to_hex(digest)[0..40]}"
+}
