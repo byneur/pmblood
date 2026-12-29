@@ -252,8 +252,9 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>, attem
     if again.is_empty() { return }
     if last { fail pmblood.Error { message: "some packages could not be downloaded" } }
 
-    // Plainly this time: no head starts. Wait a little longer before each attempt.
-    std.tasks.sleep(std.time.millis(500 * attempt.to_i64())) catch {
+    // Plainly this time: no head starts. Wait twice as long before each attempt.
+    let wait: u64 = 500 << (attempt - 1)
+    std.tasks.sleep(std.time.millis(wait.to_i64())) catch {
         std.tasks.Cancelled { .. } => fail pmblood.Error { message: "cancelled" },
     }
     let retry: Vec<pmblood.store.Job> = []

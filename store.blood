@@ -80,14 +80,17 @@ pub const CURL: [str; 20] = [
     "--speed-limit", "1", "--speed-time", "60", "--connect-timeout",
 ]
 
-/// curl's exit codes for an HTTP status of 400 or more and for a file over the size limit.
-const HTTP_ERROR: str = "22"
-const TOO_LARGE: str = "63"
+/// Whether asking again would not help, from curl's exit code and the HTTP status: the tarball is
+/// over the size limit (63), or the server said no (22) for a reason other than being busy.
+pub fn is_final(code: str, status: str) -> bool {
+    code == "63" || code == "22" && status.starts_with("4") && status != "408" && status != "425" && status != "429"
+}
 
 /// Downloads some jobs with one curl process, over one HTTP/2 connection when the registry has
 /// it, and sends the number of each to `ready` as it arrives. Returns what went wrong, or "".
-/// curl reports each tarball on a line `done EXITCODE NUMBER`. A broken connection is a problem only
-/// in the `last` attempt; before that, the caller asks again for what `is_arrived` says is missing.
+/// curl reports each tarball on a line `done EXITCODE NUMBER STATUS`, after its own message if it
+/// failed. What may work later is a problem only in the `last` attempt; before that, the caller asks
+/// again for what `is_arrived` says is missing.
 pub fn download(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } {
     if range.from >= range.to { return "" }
     try { run_curl(tmp, jobs, range, last, ready)? } catch {
@@ -100,7 +103,7 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.
     std.sys.write_text(config, curl_config(tmp, jobs, range))?
     let cmd = std.sys.command("curl")
     for arg in CURL { cmd.args.push(arg.clone()) }
-    for arg in ["30", "--retry", "3", "--parallel", "--parallel-max", "128", "--write-out", "%{stderr}done %{exitcode} %{urlnum}\n", "--config"] {
+    for arg in ["10", "--parallel", "--parallel-max", "128", "--write-out", "%{stderr}done %{exitcode} %{urlnum} %{http_code}\n", "--config"] {
         cmd.args.push(arg.clone())
     }
     cmd.args.push(config.clone())
@@ -109,8 +112,9 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.
     options.stdout = .Null
     let child = std.sys.spawn_io(cmd, options)?
     let pending = std.bytes.Bytes.new()
-    let problems = ""
-    // Asking again would not help.
+    let reason = ""
+    let failure = ""
+    let failed: u64 = 0
     let refused = false
     let outcome = try {
         while child.read_stderr_some(mut pending)? > 0 {
@@ -119,24 +123,23 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.
             for line in text.split("\n") {
                 if end + line.len() >= text.len() { break }
                 end += line.len() + 1
-                if !line.starts_with("done ") {
-                    problems.push("$line\n")
+                let words = line.split(" ")
+                if words.len() != 4 || words[0] != "done" {
+                    reason = line.clone()
                     continue
                 }
-                let report: str = line[5..line.len()]
-                let found: Option<u64> = try std.text.find(report, " ")
-                let .Some(space) = found else { continue }
-                let number: Option<u64> = try std.num.parse_u64(report[space + 1..report.len()])
+                let number: Option<u64> = try std.num.parse_u64(words[2])
                 let .Some(n) = number else { continue }
                 if range.from + n >= range.to { continue }
-                if report[0..space] == "0" {
+                if words[1] == "0" {
                     mark_arrived(jobs[range.from + n])
                     let _ = ready.send(range.from + n)
-                } else {
-                    let code: str = report[0..space]
-                    if code == HTTP_ERROR || code == TOO_LARGE { refused = true }
-                    problems.push("could not download ${jobs[range.from + n].label}\n")
+                    continue
                 }
+                failed += 1
+                let final = is_final(words[1], words[3])
+                if failure.is_empty() || final && !refused { failure = "could not download ${jobs[range.from + n].label}: $reason" }
+                refused = refused || final
             }
             let rest: str = text[end..text.len()].clone()
             pending.clear()
@@ -146,7 +149,8 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.
     let status = std.sys.IoChild.wait(move child)?
     outcome?
     if status is .Code(0) || !refused && !last { return "" }
-    if problems.is_empty() { "curl stopped before it finished" } else { problems.trim().clone() }
+    if failed == 0 { return "curl stopped before it finished: $reason" }
+    if failed == 1 { failure } else { "$failure (and ${failed - 1} more)" }
 }
 
 /// Only follow a download this far along: a smaller one ends before it is worth it.
