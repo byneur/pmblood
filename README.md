@@ -1,6 +1,6 @@
 # pmblood
 
-Instalador de dependencias de npm escrito en [Blood](https://github.com/anomalyco/blood). Lee `package-lock.json`, descarga en paralelo, comprueba cada paquete y enlaza `node_modules` desde un almacén común, así que cada versión ocupa disco una sola vez.
+Gestor de dependencias para proyectos de npm, escrito en [Blood](https://github.com/anomalyco/blood). Añade, actualiza, instala y audita paquetes: lee `package-lock.json`, descarga en paralelo, comprueba cada paquete y enlaza `node_modules` desde un almacén común, así que cada versión ocupa disco una sola vez.
 
 Es experimental: Blood aún no es estable.
 
