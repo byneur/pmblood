@@ -80,17 +80,22 @@ pub const CURL: [str; 20] = [
     "--speed-limit", "1", "--speed-time", "60", "--connect-timeout",
 ]
 
+/// curl's exit codes for an HTTP status of 400 or more and for a file over the size limit.
+const HTTP_ERROR: str = "22"
+const TOO_LARGE: str = "63"
+
 /// Downloads some jobs with one curl process, over one HTTP/2 connection when the registry has
 /// it, and sends the number of each to `ready` as it arrives. Returns what went wrong, or "".
-/// curl reports each tarball on a line `done EXITCODE NUMBER`.
-pub fn download(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } {
+/// curl reports each tarball on a line `done EXITCODE NUMBER`. A broken connection is a problem only
+/// in the `last` attempt; before that, the caller asks again for what `is_arrived` says is missing.
+pub fn download(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } {
     if range.from >= range.to { return "" }
-    try { run_curl(tmp, jobs, range, ready)? } catch {
+    try { run_curl(tmp, jobs, range, last, ready)? } catch {
         std.sys.IoError { path, kind } => "could not run curl, which pmblood needs to download packages ($path: $kind)",
     }
 }
 
-priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, last: bool, ready: std.sync.Channel<u64>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let config = "$tmp/curl-${range.from}.conf"
     std.sys.write_text(config, curl_config(tmp, jobs, range))?
     let cmd = std.sys.command("curl")
@@ -105,6 +110,8 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel
     let child = std.sys.spawn_io(cmd, options)?
     let pending = std.bytes.Bytes.new()
     let problems = ""
+    // Asking again would not help.
+    let refused = false
     let outcome = try {
         while child.read_stderr_some(mut pending)? > 0 {
             let text = pending.to_str() ?? ""
@@ -126,6 +133,8 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel
                     mark_arrived(jobs[range.from + n])
                     let _ = ready.send(range.from + n)
                 } else {
+                    let code: str = report[0..space]
+                    if code == HTTP_ERROR || code == TOO_LARGE { refused = true }
                     problems.push("could not download ${jobs[range.from + n].label}\n")
                 }
             }
@@ -136,7 +145,8 @@ priv fn run_curl(tmp: str, jobs: Vec<Job>, range: Range, ready: std.sync.Channel
     }
     let status = std.sys.IoChild.wait(move child)?
     outcome?
-    if status is .Code(0) { "" } else { problems.trim().clone() }
+    if status is .Code(0) || !refused && !last { return "" }
+    if problems.is_empty() { "curl stopped before it finished" } else { problems.trim().clone() }
 }
 
 /// Only follow a download this far along: a smaller one ends before it is worth it.
@@ -203,6 +213,9 @@ priv fn follow(site: Site, n: u64, job: Job, ready: std.sync.Channel<u64>, mut o
 /// True for exactly one caller.
 priv fn claim(job: Job) -> bool { job.claimed.fetch_add(1, .AcqRel) == 0 }
 
+/// Whether curl has written the whole tarball.
+pub fn is_arrived(job: Job) -> bool { job.arrived.load(.Acquire) == 1 }
+
 priv fn mark_arrived(job: Job) { job.arrived.store(1, .Release) }
 
 /// Whether the tarball may still be on its way with nobody unpacking it.
@@ -233,11 +246,11 @@ priv fn add(site: Site, n: u64, job: Job, split: bool, ready: std.sync.Channel<u
     let index = unpack(job, "${site.tmp}/$n", split) { mut into =>
         loop {
             // Look before reading: whatever is there once the tarball has arrived is all of it.
-            let complete = job.arrived.load(.Acquire) == 1
+            let complete = is_arrived(job)
             let got: Option<u64> = try pmblood.posix.read(input, mut into, READ_SIZE)
             if complete || got != .Some(0) { break got }
             // The download ended without this tarball.
-            if ready.is_closed() && job.arrived.load(.Acquire) == 0 { break .None }
+            if ready.is_closed() && !is_arrived(job) { break .None }
             std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => break .None }
         }
     }?

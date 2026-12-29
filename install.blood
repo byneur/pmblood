@@ -68,7 +68,7 @@ pub fn run(dir: str, options: Options) -> str
     if stored.len() > 0 {
         first_error(std.tasks.par_map_dynamic(stored.view_of(), 1, { job => pmblood.store.install_stored(site, job) }))?
     }
-    if downloads > 0 { fetch(site, move absent)? }
+    if downloads > 0 { fetch(site, move absent, 1)? }
     for link in plan.links { link_workspace(staged, link)? }
     for package in plan.packages { link_bins(staged, package)? }
     std.sys.write_text("$staged/node_modules/$MARK", mark)?
@@ -202,8 +202,11 @@ priv fn first_error(messages: Vec<str>) fails { pmblood.Error } {
 /// How many packages may go first, on a connection of their own.
 const FIRST: u64 = 48
 
-/// Downloads, unpacks and installs, all at the same time.
-priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>)
+/// How many times to ask for a tarball when the connection breaks.
+const ATTEMPTS: u64 = 4
+
+/// Downloads, unpacks and installs, all at the same time. Then asks again for what did not arrive.
+priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>, attempt: u64)
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, pmblood.posix.Posix }
     fails { pmblood.Error, std.sys.IoError }
 {
@@ -220,12 +223,13 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>)
     let workers: Vec<u64> = []
     for i in 0..std.tasks.Tasks.width() { workers.push(i) }
 
+    let last = attempt >= ATTEMPTS
     let ready: std.sync.Channel<u64> = std.sync.Channel.unbounded()
     let (download, outcomes) = scope {
         let feeder = fork {
             let (one, two) = all {
-                pmblood.store.download(site.tmp, ordered, large, ready),
-                pmblood.store.download(site.tmp, ordered, small, ready),
+                pmblood.store.download(site.tmp, ordered, large, last, ready),
+                pmblood.store.download(site.tmp, ordered, small, last, ready),
             }
             std.sync.Channel.close(ready)
             if one.is_empty() { two } else { one }
@@ -243,9 +247,15 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>)
         if !outcome.problem.is_empty() { fail pmblood.Error { message: outcome.problem.clone() } }
         for n in outcome.again { let _ = again.insert(n) }
     }
+    // Trust what arrived, not how curl ended.
+    for n in 0..ordered.len() { if !pmblood.store.is_arrived(ordered[n]) { let _ = again.insert(n) } }
     if again.is_empty() { return }
+    if last { fail pmblood.Error { message: "some packages could not be downloaded" } }
 
-    // Once more, plainly: no head starts.
+    // Plainly this time: no head starts. Wait a little longer before each attempt.
+    std.tasks.sleep(std.time.millis(500 * attempt.to_i64())) catch {
+        std.tasks.Cancelled { .. } => fail pmblood.Error { message: "cancelled" },
+    }
     let retry: Vec<pmblood.store.Job> = []
     let n: u64 = 0
     for job in move ordered {
@@ -260,7 +270,7 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>)
     }
     let tmp = "${site.tmp}/again"
     std.sys.Fs.make_dir_all(tmp)?
-    fetch(pmblood.store.Site { root: site.root.clone(), tmp, staged: site.staged.clone() }, move retry)?
+    fetch(pmblood.store.Site { root: site.root.clone(), tmp, staged: site.staged.clone() }, move retry, attempt + 1)?
 }
 
 /// `../` once for each folder in `path`.

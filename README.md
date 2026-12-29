@@ -51,7 +51,7 @@ python3 bench/measure.py --rounds 15
 - **`package.json` y `package-lock.json` deben coincidir.**
 - **Espera de 24 horas:** `lock`, `add`, `remove` y `update` ignoran versiones recién publicadas, salvo con `--now`.
 - **Rechaza tarballs** con rutas o enlaces hacia fuera de su carpeta, de más de 1 GiB, o de más de 2 GiB descomprimidos.
-- **Todo o nada:** si algo falla, el `node_modules` anterior sigue igual.
+- **Todo o nada:** si se corta la conexión, pide otra vez lo que falta, y si aun así algo falla, el `node_modules` anterior sigue igual.
 - `pmblood verify` busca archivos del almacén que hayan cambiado. Encuentra accidentes, no a un atacante que ya pueda escribir en tu carpeta personal.
 
 El TLS lo hace `curl`, porque el de Blood no está auditado. El SHA-512 sí es el de Blood.
@@ -71,6 +71,7 @@ Los archivos de `node_modules` son enlaces duros al almacén: si editas uno, cam
 ```sh
 blood check && blood test && blood lint
 tests/compare-with-npm.sh   # instala bench/project con pmblood y con npm, y compara cada archivo
+tests/broken-network.sh     # instala con descargas que se cortan
 ```
 
 GitHub ejecuta todo esto en cada cambio.

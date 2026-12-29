@@ -28,3 +28,5 @@ jobs:
       - run: blood build pmblood.main -o pmblood
       - name: Compare a real install with npm
         run: tests/compare-with-npm.sh
+      - name: Install over a network that breaks
+        run: tests/broken-network.sh
