@@ -7,7 +7,7 @@ priv fn linux() -> pmblood.lock.Platform { pmblood.lock.Platform { os: "linux", 
 /// The plan for a project that wants `a`, with these packages: `a:b,c b:a c:` means that `a` uses
 /// `b` and `c`, and `b` uses `a`. All are 1.0.0.
 priv fn plan_of(packages: str) -> Plan fails { pmblood.lock.Error } {
-    let source = "pmblood.lock 1\n\nproject .\n  needs a 1.0.0 1\n"
+    let source = "pmblood.lock 2\n\nproject .\n  needs a 1.0.0 1\n"
     for package in packages.split(" ") {
         let parts = package.split(":")
         source.push("\npackage ${parts[0]} 1.0.0\n  sha512 $EMPTY\n")
@@ -60,7 +60,7 @@ test "a very long chain does not run out of stack" {
 }
 
 test "something that needs an unsupported package is left out, or refused if the project asks for it" {
-    let source = "pmblood.lock 1\n\nproject .\n  optional a 1.0.0 1\n\npackage a 1.0.0\n  sha512 $EMPTY\n  needs b 1.0.0\n\npackage b 1.0.0\n  sha512 $EMPTY\n  os darwin\n"
+    let source = "pmblood.lock 2\n\nproject .\n  optional a 1.0.0 1\n\npackage a 1.0.0\n  sha512 $EMPTY\n  needs b 1.0.0\n\npackage b 1.0.0\n  sha512 $EMPTY\n  os darwin\n"
     let chosen = plan(pmblood.lock.read(source)?, linux(), false)?
     assert chosen.mounts.len() == 0 && chosen.skipped == 2
     let refused: str = try { let _ = plan(pmblood.lock.read(source.replace("optional a", "needs a"))?, linux(), false)?; "" } catch { pmblood.lock.Error { message } => message }
@@ -68,7 +68,7 @@ test "something that needs an unsupported package is left out, or refused if the
 }
 
 test "production leaves out what is only for development" {
-    let source = "pmblood.lock 1\n\nproject .\n  needs a 1.0.0 1\n  dev b 1.0.0 1\n\npackage a 1.0.0\n  sha512 $EMPTY\n  if-present b 1.0.0\n  needs c 1.0.0\n\npackage b 1.0.0\n  sha512 $EMPTY\n  needs c 1.0.0\n\npackage c 1.0.0\n  sha512 $EMPTY\n"
+    let source = "pmblood.lock 2\n\nproject .\n  needs a 1.0.0 1\n  dev b 1.0.0 1\n\npackage a 1.0.0\n  sha512 $EMPTY\n  if-present b 1.0.0\n  needs c 1.0.0\n\npackage b 1.0.0\n  sha512 $EMPTY\n  needs c 1.0.0\n\npackage c 1.0.0\n  sha512 $EMPTY\n"
     let lock = pmblood.lock.read(source)?
     assert plan(lock, linux(), false)?.mounts.len() == 3
     let prod = plan(lock, linux(), true)?

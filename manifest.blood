@@ -1,0 +1,155 @@
+/// Changes package.json without touching the rest of it: the order, the spaces and the strange
+/// things that its author put there stay.
+namespace pmblood.manifest
+
+const FIELDS: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+
+/// The object at `at` as a list, where each one's quotes, colon and value are.
+priv fn fields_of(text: str, at: u64) -> Vec<pmblood.scan.Field> {
+    let bytes = std.bytes.of_str(text).view_of()
+    pmblood.scan.fields(bytes, pmblood.scan.after_space(bytes, at)) ?? []
+}
+
+priv fn name_in(text: str, field: pmblood.scan.Field) -> str { text[field.name_from..field.name_to].clone() }
+
+priv fn place_of(text: str, fields: Vec<pmblood.scan.Field>, name: str) -> Option<u64> {
+    for i in 0..fields.len() { if name_in(text, fields[i]) == name { return .Some(i) } }
+    .None
+}
+
+priv fn cut(text: str, from: u64, to: u64, with: str) -> str { "${text[0..from]}$with${text[to..text.len()]}" }
+
+/// Which field has the package, if one does.
+pub fn field_of(text: str, name: str) -> str {
+    let all = fields_of(text, 0)
+    for field in FIELDS {
+        let .Some(i) = place_of(text, all, field) else { continue }
+        if place_of(text, fields_of(text, all[i].from), name) is .Some(_) { return field.clone() }
+    }
+    ""
+}
+
+/// Something that package.json asks for, and in which field.
+pub struct Line {
+    pub field: str
+    pub name: str
+    pub range: str
+}
+
+/// Adds a line to package.json, or changes it. A new one goes in order of name.
+pub fn set(text: str, line: Line) -> str {
+    let Line { field, name, range } = line
+    let all = fields_of(text, 0)
+    let entry = "\"$name\": \"$range\""
+    let start = text.find("{") ?? 0
+    let open = if all.is_empty() { "\n  " } else { text[start + 1..all[0].name_from - 1].clone() }
+    let at = place_of(text, all, field)
+    let inside: Vec<pmblood.scan.Field> = if at is .Some(i) { fields_of(text, all[i].from) } else { [] }
+    if inside.is_empty() {
+        // As deep again as the fields of package.json, if they have lines of their own.
+        let last: Option<u64> = try std.text.rfind(open, "\n")
+        let more: str = if last is .Some(n) { open[n + 1..open.len()].clone() } else { "" }
+        let made = if last is .Some(_) { "{$open$more$entry$open}" } else { "{$entry}" }
+        if at is .Some(i) { return cut(text, all[i].from, all[i].to, made) }
+        if all.is_empty() { return cut(text, start + 1, text.len(), "$open\"$field\": $made\n}\n") }
+        let end = all[all.len() - 1].to
+        return cut(text, end, end, ",$open\"$field\": $made")
+    }
+    if place_of(text, inside, name) is .Some(i) { return cut(text, inside[i].from, inside[i].to, "\"$range\"") }
+    let begin = all[at ?? 0].from
+    let gap: str = text[begin + 1..inside[0].name_from - 1].clone()
+    for i in 0..inside.len() {
+        if name_in(text, inside[i]) > name { return cut(text, inside[i].name_from - 1, inside[i].name_from - 1, "$entry,$gap") }
+    }
+    let end = inside[inside.len() - 1].to
+    cut(text, end, end, ",$gap$entry")
+}
+
+/// Takes a package out of every field, and a field that ends up empty out of package.json.
+pub fn unset(text: str, name: str) -> str {
+    let out = text.clone()
+    for field in FIELDS {
+        let all = fields_of(out, 0)
+        let .Some(at) = place_of(out, all, field) else { continue }
+        let inside = fields_of(out, all[at].from)
+        let .Some(i) = place_of(out, inside, name) else { continue }
+        out = if inside.len() == 1 { without(out, all, at) } else { without(out, inside, i) }
+    }
+    out
+}
+
+priv fn without(text: str, fields: Vec<pmblood.scan.Field>, i: u64) -> str {
+    if i + 1 < fields.len() { return cut(text, fields[i].name_from - 1, fields[i + 1].name_from - 1, "") }
+    if i > 0 { return cut(text, fields[i - 1].to, fields[i].to, "") }
+    cut(text, fields[i].name_from - 1, fields[i].to, "")
+}
+
+/// The project at `dir` and its workspaces, in order of path.
+pub fn members(dir: str, source: str) -> Vec<pmblood.resolve.Member> needs { std.sys.Fs } fails { pmblood.Error, std.sys.IoError } {
+    let main = parse(source, "package.json")?
+    let paths: Vec<str> = []
+    for pattern in pmblood.npm.workspaces(main) {
+        if pattern.starts_with("!") { continue }
+        let parts: Vec<str> = []
+        for part in pattern.split("/") { if !part.is_empty() && part != "." { parts.push(part.clone()) } }
+        if parts.contains("..") { fail pmblood.Error { message: "package.json has a workspace outside the project: ${pmblood.lock.printable(pattern)}" } }
+        find(dir, "", parts, 0, mut paths)?
+    }
+    paths.sort_by { a, b => a.cmp(b) }
+    let out: Vec<pmblood.resolve.Member> = []
+    let names: Map<str, str> = Map.new()
+    for path in paths {
+        if !pmblood.npm.has_workspace(main, path) { continue }
+        let manifest = parse(pmblood.install.read_manifest("$dir/$path")?, "$path/package.json")?
+        let name = pmblood.npm.text(manifest, "name")
+        if names.lookup(name) is .Some(other) && !name.is_empty() { fail pmblood.Error { message: "$other and $path have the same name: ${pmblood.lock.printable(name)}" } }
+        names.insert(name, path.clone())
+        if out.len() > 0 && out[out.len() - 1].path == path { continue }
+        out.push(pmblood.resolve.Member { path: path.clone(), manifest })
+    }
+    let all: Vec<pmblood.resolve.Member> = [pmblood.resolve.Member { path: "", manifest: main }]
+    all.append_move(move out)
+    all
+}
+
+/// Fails if the project at `dir` is a workspace of another one, whose lockfile it shares.
+pub fn check_main(dir: str) needs { std.sys.Fs } fails { pmblood.Error, std.sys.IoError } {
+    let above = dir.clone()
+    loop {
+        let at: Option<u64> = try std.text.rfind(above, "/")
+        above = above[0..at ?? 0].clone()
+        if above.is_empty() { return }
+        if !std.sys.Fs.exists("$above/package.json")? { continue }
+        let manifest: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text("$above/package.json") ?? "") ?? .Null
+        if pmblood.npm.has_workspace(manifest, dir[above.len() + 1..dir.len()]) {
+            fail pmblood.Error { message: "this is a workspace of $above; run pmblood there" }
+        }
+    }
+}
+
+pub fn parse(source: str, file: str) -> std.json.Value fails { pmblood.Error } {
+    std.json.Value.parse(source) catch { std.json.Bad { .. } => fail pmblood.Error { message: "$file is not valid JSON" } }
+}
+
+/// Follows a pattern through the folders that exist. `pmblood.npm.has_workspace` has the last word.
+priv fn find(dir: str, at: str, parts: Vec<str>, next: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if next == parts.len() {
+        if !at.is_empty() && !out.contains(at) && pmblood.lock.is_safe_path(at) && std.sys.Fs.exists("$dir/$at/package.json")? { out.push(at.clone()) }
+        return
+    }
+    let part: str = parts[next].clone()
+    let below = if at.is_empty() { "" } else { "$at/" }
+    if !part.contains("*") {
+        if std.sys.Fs.exists("$dir/$below$part")? { find(dir, "$below$part", parts, next + 1, mut out)? }
+        return
+    }
+    if part == "**" { find(dir, at, parts, next + 1, mut out)? }
+    for entry in std.sys.Fs.list("$dir/$at")? {
+        if !(entry.kind is .Dir) || entry.name == "node_modules" || entry.name.starts_with(".") { continue }
+        if part == "**" {
+            find(dir, "$below${entry.name}", parts, next, mut out)?
+        } else if pmblood.npm.matches_name(part, entry.name) {
+            find(dir, "$below${entry.name}", parts, next + 1, mut out)?
+        }
+    }
+}

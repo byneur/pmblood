@@ -9,26 +9,25 @@ pub struct Error {
 const VERSION: str = "0.1.0"
 const USAGE: str = r#"usage: pmblood COMMAND
 
-  install [DIR]           install what pmblood.lock says (or: i, ci)
+  install [DIR]           install what pmblood.lock says (or: i)
+  ci [DIR]                the same, but never choose versions: fail if there is no lockfile
     --prod                leave out what is only for development
     --force               install again, even over a node_modules pmblood did not make
     --local               put the packages in the project, for tools that need them there
     --shared              only link to the store, even for tools that pmblood knows need --local
     --allow-host HOST     also download from HOST; only registry.npmjs.org by default
-  lock                    write pmblood.lock from package.json
-  import                  write pmblood.lock from package-lock.json
+  lock                    choose versions for package.json and write pmblood.lock, without installing
+  import                  write pmblood.lock from package-lock.json, with the versions it has
   add PACKAGE... [-D]     add packages (-D: only for development) and install
   remove PACKAGE...       remove packages and install
   update [PACKAGE...]     move to newer versions that package.json accepts and install
-    --now                 for these four: accept versions published in the last 24 hours
+    --now                 whenever versions are chosen: accept those from the last 24 hours
   run [SCRIPT [ARG...]]   run a script from package.json, or list them
   exec COMMAND [ARG...]   run a command from node_modules/.bin
   rebuild PACKAGE...      run the install scripts of these packages, which pmblood never does by itself
   audit [--prod]          list known vulnerabilities; exits with 1 if there are any
   verify                  find stored packages that changed since they were checked, and drop them
   prune                   delete stored packages that no project uses
-
-lock, add, remove and update need npm, which chooses the versions and keeps package-lock.json.
 "#
 
 /// The arguments after the command.
@@ -85,13 +84,13 @@ priv fn command(args: Vec<str>) -> u8
         "install" | "i" | "ci" => {
             if count > 1 { return misused() }
             let dir: str = if count == 1 { given.names[0].clone() } else { "." }
-            pmblood.install.run(dir, given.install)?
+            let chosen = if name != "ci" && !has_lock(dir)? { change(dir, .Lock, Args { names: [], ..given.clone() })? } else { "" }
+            "$chosen${pmblood.install.run(dir, given.install)?}"
         },
         "lock" => {
             if count > 0 { return misused() }
-            check_import()?
-            pmblood.run.npm(".", ["install"], given.now)?
-            import()?
+            let report = change(".", .Lock, given)?
+            "${report}Wrote ${pmblood.lock.FILE}\n"
         },
         "import" => {
             if count > 0 { return misused() }
@@ -99,13 +98,13 @@ priv fn command(args: Vec<str>) -> u8
         },
         "add" => {
             if count == 0 { return misused() }
-            change(if given.dev { "install --save-dev" } else { "install" }, given)?
+            change_and_install(.Add, given)?
         },
         "remove" => {
             if count == 0 { return misused() }
-            change("uninstall", given)?
+            change_and_install(.Remove, given)?
         },
-        "update" => change("update", given)?,
+        "update" => change_and_install(.Update, given)?,
         "rebuild" => {
             if count == 0 { return misused() }
             pmblood.run.rebuild(".", given.names)?
@@ -135,7 +134,7 @@ priv fn misused() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-/// Nothing if there is an option pmblood does not know, so nothing reaches npm by accident.
+/// Nothing if there is an option pmblood does not know.
 priv fn parse_args(args: Vec<str>) -> Option<Args> {
     let out = Args { names: [], install: pmblood.install.Options.standard() }
     let i: u64 = 1
@@ -170,32 +169,39 @@ priv fn import() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     "Wrote ${pmblood.lock.FILE} from ${pmblood.npm.FILE}\n"
 }
 
-/// Without its own lockfile, npm would choose every version again.
-priv fn check_import() needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if std.sys.Fs.exists(pmblood.lock.FILE)? && !std.sys.Fs.exists(pmblood.npm.FILE)? {
-        fail Error { message: "npm chooses the versions for this command and would change them all without ${pmblood.npm.FILE}; bring it back, or delete ${pmblood.lock.FILE} to start over" }
-    }
+priv fn has_lock(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$dir/${pmblood.lock.FILE}")? || std.sys.Fs.exists("$dir/${pmblood.npm.FILE}")?
 }
 
-/// Lets npm change package.json and its lockfile, then installs. If pmblood cannot install the
-/// result, the files go back to what they were.
-priv fn change(npm: str, given: Args) -> str
+/// Writes package.json and pmblood.lock as they should be after `action`. Returns what changed.
+priv fn change(dir: str, action: pmblood.change.Action, given: Args) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+    fails { Error, std.sys.IoError }
+{
+    pmblood.manifest.check_main(std.sys.Fs.resolve(dir)?)?
+    let manifest = pmblood.install.read_manifest(dir)?
+    let plan = pmblood.change.plan(dir, pmblood.change.Order {
+        action, names: given.names.clone(), dev: given.dev, now: given.now, hosts: given.install.hosts.clone(),
+    })?
+    if plan.manifest != manifest { std.sys.write_text("$dir/package.json", plan.manifest)? }
+    std.sys.write_text("$dir/${pmblood.lock.FILE}", plan.lock)?
+    plan.report
+}
+
+/// The same, and then installs. If that fails, the files go back to what they were.
+priv fn change_and_install(action: pmblood.change.Action, given: Args) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, pmblood.posix.Posix }
     fails { Error, std.sys.IoError }
 {
-    check_import()?
     let manifest = pmblood.install.read_manifest(".")?
-    let lock: Option<str> = try std.sys.Fs.read_text(pmblood.npm.FILE)
-    let args: Vec<str> = []
-    for word in npm.split(" ") { args.push(word.clone()) }
-    for name in given.names { args.push(name.clone()) }
-    pmblood.run.npm(".", args, given.now)?
-    let options = pmblood.install.Options { import: true, ..given.install.clone() }
-    pmblood.install.run(".", options) catch {
+    let lock: Option<str> = try std.sys.Fs.read_text(pmblood.lock.FILE)
+    let report = change(".", action, given)?
+    let done = pmblood.install.run(".", given.install) catch {
         e => {
             std.sys.write_text("package.json", manifest)?
-            if lock is .Some(old) { std.sys.write_text(pmblood.npm.FILE, old)? } else { std.sys.Fs.remove(pmblood.npm.FILE)? }
+            if lock is .Some(old) { std.sys.write_text(pmblood.lock.FILE, old)? } else { std.sys.Fs.remove(pmblood.lock.FILE)? }
             fail e
         },
     }
+    "$report$done"
 }

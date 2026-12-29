@@ -39,7 +39,7 @@ priv fn chosen(source: str, platform: pmblood.lock.Platform) -> str fails { pmbl
 
 test "each package keeps the version that Node would find" {
     let source = doc("\"a\":\"^1\",\"b\":\"^2\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"b\":\"^1\"}")},${entry("node_modules/a/node_modules/b", "1.5.0", "")},${entry("node_modules/b", "2.0.0", "")}")
-    assert shown(source) == "project .; needs a 1.0.0 ^1; needs b 2.0.0 ^2; package a 1.0.0; needs b 1.5.0; package b 1.5.0; package b 2.0.0"
+    assert shown(source) == "project .; needs a 1.0.0 ^1; needs b 2.0.0 ^2; package a 1.0.0; needs b 1.5.0 ^1; package b 1.5.0; package b 2.0.0"
 }
 
 test "a version in several folders is one package if it uses the same, and two if not" {
@@ -47,13 +47,13 @@ test "a version in several folders is one package if it uses the same, and two i
     assert read(same)?.packages.len() == 3
     // Each `x` finds another `y`.
     let other = doc("\"a\":\"1\",\"x\":\"1\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"x\":\"1\",\"y\":\"2\"}")},${entry("node_modules/a/node_modules/x", "1.0.0", "\"dependencies\":{\"y\":\"*\"}")},${entry("node_modules/a/node_modules/y", "2.0.0", "")},${entry("node_modules/x", "1.0.0", "\"dependencies\":{\"y\":\"*\"}")},${entry("node_modules/y", "1.0.0", "")}")
-    assert shown(other).contains("package x 1.0.0; needs y 2.0.0; package x 1.0.0#2; needs y 1.0.0")
+    assert shown(other).contains("package x 1.0.0; needs y 2.0.0 *; package x 1.0.0#2; needs y 1.0.0 *")
 }
 
 test "optional peers are used only if something else brings them" {
     let peer = "\"peerDependencies\":{\"p\":\"1\"},\"peerDependenciesMeta\":{\"p\":{\"optional\":true},\"q\":{\"optional\":true}}"
     let source = doc("\"a\":\"1\"", "${entry("node_modules/a", "1.0.0", peer)},${entry("node_modules/p", "1.0.0", "\"dev\":true")},${entry("node_modules/q", "1.0.0", "\"dev\":true")}")
-    assert shown(source).contains("package a 1.0.0; if-present p 1.0.0; if-present q 1.0.0")
+    assert shown(source).contains("package a 1.0.0; if-present p 1.0.0 1; if-present q 1.0.0 *")
     assert chosen(source, linux())? == "a -0"
 }
 
@@ -64,7 +64,7 @@ test "aliases keep the name that the code asks for" {
 
 test "what a bundled package needs from outside goes next to its owner" {
     let source = doc("\"a\":\"1\"", "${entry("node_modules/a", "1.0.0", "\"dependencies\":{\"in\":\"1\"}")},\"node_modules/a/node_modules/in\":{\"inBundle\":true,\"dependencies\":{\"out\":\"1\"}},${entry("node_modules/out", "1.0.0", "")}")
-    assert shown(source) == "project .; needs a 1.0.0 1; package a 1.0.0; needs out 1.0.0; package out 1.0.0"
+    assert shown(source) == "project .; needs a 1.0.0 1; package a 1.0.0; needs out 1.0.0 1; package out 1.0.0"
 }
 
 test "workspaces have their own dependencies and links to each other" {

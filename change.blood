@@ -1,0 +1,174 @@
+/// `pmblood lock`, `add`, `remove` and `update`: they change what the project asks for, or the
+/// answers, and write both down.
+namespace pmblood.change
+
+@derive(Eq, Copy)
+pub enum Action {
+    Lock
+    Add
+    Remove
+    Update
+}
+
+pub struct Order {
+    pub action: Action
+    pub names: Vec<str>
+    pub dev: bool = false
+    pub now: bool = false
+    pub hosts: Vec<str>
+}
+
+/// The files as they should be, and what to tell the user.
+pub struct Plan {
+    pub manifest: str
+    pub lock: str
+    pub report: str
+}
+
+/// What someone writes after `pmblood add`.
+pub struct Wish {
+    /// The name in package.json.
+    pub name: str
+    /// `npm:react@` if that is not the real one, or "".
+    pub before: str
+    /// A range or a tag.
+    pub range: str
+}
+
+/// Reads `react`, `react@18`, `@types/node@latest` or `old-react@npm:react@17`.
+pub fn wish(text: str) -> Option<Wish> {
+    let name = pmblood.spec.name_of(text)
+    if !pmblood.lock.is_name(name) { return .None }
+    let rest: str = if text.len() > name.len() + 1 { text[name.len() + 1..text.len()].trim().clone() } else { "" }
+    if !pmblood.lock.is_plain(rest) { return .None }
+    let .Registry { name: real, range } = pmblood.spec.read(name, rest) else { return .None }
+    .Some(Wish { before: if rest.starts_with("npm:") { "npm:$real@" } else { "" }, name, range })
+}
+
+/// Works out the change without writing anything. `import` says to start from npm's lockfile if
+/// there is no other.
+pub fn plan(dir: str, order: Order) -> Plan
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let manifest = pmblood.install.read_manifest(dir)?
+    let before = lock_before(dir)?
+    let wishes: Vec<Wish> = []
+    if order.action == .Add {
+        for text in order.names {
+            let .Some(one) = wish(text) else { fail pmblood.Error { message: "pmblood cannot add ${pmblood.lock.printable(text)}; it knows NAME, NAME@VERSION and NAME@npm:OTHER@VERSION" } }
+            let field = pmblood.manifest.field_of(manifest, one.name)
+            if order.dev && !field.is_empty() && field != "devDependencies" { manifest = pmblood.manifest.unset(manifest, one.name) }
+            if order.dev { field = "devDependencies" } else if field.is_empty() { field = "dependencies" }
+            let range = if one.range.is_empty() { "latest" } else { one.range.clone() }
+            manifest = pmblood.manifest.set(manifest, pmblood.manifest.Line { field, name: one.name.clone(), range: "${one.before}$range" })
+            wishes.push(move one)
+        }
+    }
+    if order.action == .Remove {
+        for name in order.names {
+            if pmblood.manifest.field_of(manifest, name).is_empty() { fail pmblood.Error { message: "package.json does not ask for ${pmblood.lock.printable(name)}" } }
+            manifest = pmblood.manifest.unset(manifest, name)
+        }
+    }
+    if order.action == .Update {
+        for name in order.names {
+            let known = false
+            for p in before.packages { if p.name == name { known = true } }
+            if !known { fail pmblood.Error { message: "this project does not use ${pmblood.lock.printable(name)}" } }
+        }
+    }
+    let renew: Vec<str> = []
+    for one in wishes { renew.push(one.name.clone()) }
+    let update = order.action == .Update
+    let answer = choose(pmblood.resolve.Request {
+        members: pmblood.manifest.members(dir, manifest)?, before: before.clone(), forget: if update { order.names.clone() } else { [] },
+        forget_all: update && order.names.is_empty(), renew, now: order.now, hosts: order.hosts.clone(), servers: servers(dir)?,
+    })?
+    // Someone who asks for the latest version wants its later ones too.
+    for one in wishes {
+        if pmblood.semver.range(if one.range.is_empty() { "latest" } else { one.range }) is .Some(_) { continue }
+        for w in 0..answer.lock.projects[0].wants.len() {
+            let want = answer.lock.projects[0].wants[w].clone()
+            if want.name != one.name { continue }
+            let .Package(n) = want.to else { continue }
+            let range = "${one.before}^${answer.lock.packages[n].version}"
+            manifest = pmblood.manifest.set(manifest, pmblood.manifest.Line { field: pmblood.manifest.field_of(manifest, one.name), name: one.name.clone(), range: range.clone() })
+            answer.lock.projects[0].wants[w].range = range
+        }
+    }
+    let report = changes(before, answer.lock)
+    report.push(warnings(answer.notes))
+    if std.sys.Fs.exists("$dir/${pmblood.npm.FILE}")? { report.push("${pmblood.npm.FILE} is not used any more; you can delete it\n") }
+    Plan { manifest, lock: pmblood.lock.write(answer.lock), report }
+}
+
+/// Chooses with a folder of its own in the store.
+priv fn choose(move request: pmblood.resolve.Request) -> pmblood.resolve.Answer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
+    let tmp = "${pmblood.install.store_root()?}/tmp-$pid-$seed"
+    std.sys.Fs.make_dir_all(tmp)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    pmblood.resolve.run(move request, tmp)?
+}
+
+priv fn lock_before(dir: str) -> pmblood.lock.Lock needs { std.sys.Fs } fails { pmblood.Error, std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/${pmblood.lock.FILE}")? && !std.sys.Fs.exists("$dir/${pmblood.npm.FILE}")? {
+        return pmblood.lock.Lock { projects: [], packages: [] }
+    }
+    let (source, _) = pmblood.install.find_lock(dir, false)?
+    pmblood.lock.read(source) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
+}
+
+/// npm's order: the environment, the project and the user.
+priv fn servers(dir: str) -> pmblood.registry.Servers needs { std.sys.Fs, std.sys.Env } fails { pmblood.Error, std.sys.IoError } {
+    let texts: Vec<str> = []
+    for name in ["npm_config_registry", "NPM_CONFIG_REGISTRY"] {
+        let given = std.sys.Env.var(name) ?? ""
+        if !given.is_empty() { texts.push("registry=$given") }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    for file in ["$dir/.npmrc", "$home/.npmrc"] {
+        if std.sys.Fs.exists(file)? { texts.push(std.sys.Fs.read_text(file) catch { _ => fail pmblood.Error { message: "cannot read $file" } }) }
+    }
+    pmblood.registry.configure(texts)?
+}
+
+/// What the main project gets directly, by name.
+priv fn direct(lock: pmblood.lock.Lock) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if lock.projects.is_empty() { return out }
+    for want in lock.projects[0].wants { if want.to is .Package(n) { out.insert(want.name.clone(), lock.packages[n].version.clone()) } }
+    out
+}
+
+/// What changed among the packages that package.json asks for, and how many others did.
+priv fn changes(before: pmblood.lock.Lock, after: pmblood.lock.Lock) -> str {
+    if before.projects.is_empty() { return "" }
+    let (old, new) = (direct(before), direct(after))
+    let out = ""
+    for (name, version) in old.entries() { if !new.contains(name) { out.push("- $name $version\n") } }
+    for (name, version) in new.entries() {
+        let .Some(was) = old.lookup(name) else {
+            out.push("+ $name $version\n")
+            continue
+        }
+        if was != version { out.push("  $name $was -> $version\n") }
+    }
+    out
+}
+
+/// How many warnings to show.
+const MOST: u64 = 10
+
+priv fn warnings(notes: Vec<str>) -> str {
+    let out = ""
+    for i in 0..notes.len() {
+        if i == MOST { out.push("(and ${notes.len() - MOST} more)\n"); break }
+        out.push("warning: ${notes[i]}\n")
+    }
+    out
+}

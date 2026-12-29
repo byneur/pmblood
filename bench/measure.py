@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Compares pmblood with npm, pnpm and Bun on the project in bench/project.
 
-    python3 bench/measure.py [--rounds N] [--tools pmblood,bun] [cold|warm|noop ...]
+    python3 bench/measure.py [--rounds N] [--tools pmblood,bun] [new|choose|cold|warm|noop ...]
 
 bun-global and pnpm-global are the same tools with their shared store on, which works like
 pmblood's. They have it off by default. pmblood-local puts the packages in the project, as pmblood
 does by itself for the tools that need it.
 
-cold: nothing downloaded yet. warm: everything in the cache, no node_modules. noop: nothing to do.
+new: only package.json, so the tool chooses the versions too, and nothing downloaded yet. choose: the
+same without installing. cold: with a lockfile, nothing downloaded yet. warm: everything in the
+cache, no node_modules. noop: nothing to do.
 
 Each round runs every tool once, in a different order, so a slow moment of the network or the disk
 does not always hit the same one. Memory is sampled in an extra round, because sampling slows the
@@ -31,12 +33,14 @@ PMBLOOD = os.path.join(HERE, "..", "pmblood")
 
 # command: the install. cache: the variables that move the tool's cache to a folder. convert: how
 # the tool turns package-lock.json into its own lockfile, so that all install the same versions.
-# settings: a file to write in the project.
+# new, choose: the commands for a project without a lockfile. settings: a file to write in the project.
 TOOLS = {
     "pmblood": dict(
         command=[PMBLOOD, "install"],
         cache=lambda c: {"PMBLOOD_STORE": c},
         convert=[PMBLOOD, "import"],
+        new=[PMBLOOD, "install"],
+        choose=[PMBLOOD, "lock"],
     ),
     "pmblood-local": dict(
         command=[PMBLOOD, "install", "--local"],
@@ -47,11 +51,15 @@ TOOLS = {
         command=["bun", "install", "--frozen-lockfile", "--ignore-scripts"],
         cache=lambda c: {"BUN_INSTALL_CACHE_DIR": c},
         convert=["bun", "install", "--lockfile-only"],
+        new=["bun", "install", "--ignore-scripts"],
+        choose=["bun", "install", "--lockfile-only", "--ignore-scripts"],
     ),
     "pnpm": dict(
         command=["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"],
         cache=lambda c: {"XDG_DATA_HOME": c, "XDG_CACHE_HOME": c + "/cache", "XDG_STATE_HOME": c + "/state", "CI": "1"},
         convert=["pnpm", "import"],
+        new=["pnpm", "install", "--no-frozen-lockfile", "--ignore-scripts"],
+        choose=["pnpm", "install", "--lockfile-only", "--no-frozen-lockfile", "--ignore-scripts"],
     ),
     "bun-global": dict(
         command=["bun", "install", "--frozen-lockfile", "--ignore-scripts", "--linker", "isolated"],
@@ -68,6 +76,8 @@ TOOLS = {
     "npm": dict(
         command=["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
         cache=lambda c: {"npm_config_cache": c},
+        new=["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"],
+        choose=["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
     ),
 }
 
@@ -86,6 +96,15 @@ def memory(pid):
         except (OSError, TypeError):
             pass  # It ended while we looked.
     return total / 1024
+
+
+def forget(folder, tool):
+    """Leaves only package.json and the settings of the tool."""
+    keep = {"package.json", tool.get("settings", ("",))[0]}
+    for name in os.listdir(folder):
+        path = f"{folder}/{name}"
+        if name not in keep:
+            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
 
 
 def run(command, folder, env, sample=False):
@@ -122,12 +141,12 @@ def disk(*folders):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("cases", nargs="*", default=["cold", "warm", "noop"], help="cold, warm or noop")
+    parser.add_argument("cases", nargs="*", default=["cold", "warm", "noop"], help="new, choose, cold, warm or noop")
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--tools", help="for example pmblood,bun; by default, every one that is installed")
     args = parser.parse_args()
-    if set(args.cases) - {"cold", "warm", "noop"} or args.rounds < 1:
-        parser.error("cases are cold, warm and noop, and there must be at least one round")
+    if set(args.cases) - {"new", "choose", "cold", "warm", "noop"} or args.rounds < 1:
+        parser.error("cases are new, choose, cold, warm and noop, and there must be at least one round")
     if not os.path.exists(PMBLOOD):
         sys.exit("Build pmblood first: blood build pmblood.main -o pmblood")
     names = args.tools.split(",") if args.tools else [n for n in TOOLS if shutil.which(TOOLS[n]["command"][0])]
@@ -154,8 +173,12 @@ def main():
                 os.remove(f"{folder[name]}/package-lock.json")
         print()
 
+        everyone = names
         for case in args.cases:
-            if case != "cold":
+            # Without a lockfile the tools can choose different versions, so those cases go apart.
+            fresh = case in ("new", "choose")
+            names = [n for n in everyone if not fresh or case in TOOLS[n]]
+            if case in ("warm", "noop"):
                 for name in names:
                     run(TOOLS[name]["command"], folder[name], env[name])
             timed, peak = {n: [] for n in names}, {}
@@ -163,12 +186,16 @@ def main():
                 last = i == args.rounds
                 shift = i % len(names)
                 for name in names[shift:] + names[:shift]:
-                    if case != "noop":
-                        shutil.rmtree(f"{folder[name]}/node_modules", ignore_errors=True)
-                    if case == "cold":
+                    place = f"{work}/{name}/new" if fresh else folder[name]
+                    if fresh:
+                        shutil.copytree(folder[name], place, dirs_exist_ok=True, ignore=shutil.ignore_patterns("node_modules"))
+                        forget(place, TOOLS[name])
+                    elif case != "noop":
+                        shutil.rmtree(f"{place}/node_modules", ignore_errors=True)
+                    if fresh or case == "cold":
                         shutil.rmtree(cache[name])
                         os.makedirs(cache[name])
-                    result = run(TOOLS[name]["command"], folder[name], env[name], sample=last)
+                    result = run(TOOLS[name][case if fresh else "command"], place, env[name], sample=last)
                     if last:
                         peak[name] = result[2]
                     else:
@@ -177,7 +204,7 @@ def main():
             for name in names:
                 wall = [r[0] for r in timed[name]]
                 cpu = statistics.median(r[1] for r in timed[name])
-                space = disk(f"{folder[name]}/node_modules", cache[name])
+                space = disk(f"{work}/{name}/new" if fresh else f"{folder[name]}/node_modules", cache[name])
                 print(f"  {name:11} {statistics.median(wall):6.{1 if statistics.median(wall) < 10 else 0}f} ms ({min(wall):.0f}-{max(wall):.0f})"
                       f"  cpu {cpu:6.0f} ms  memory {peak[name]:4.0f} MiB  disk {space:4.0f} MiB")
 

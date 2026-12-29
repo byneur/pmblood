@@ -66,7 +66,7 @@ priv fn ask(body: str) -> str
     defer { let _ = try std.sys.Fs.remove_tree(tmp) }
     std.sys.write_text("$tmp/question.json", body)?
     let cmd = std.sys.command("curl")
-    for arg in pmblood.store.CURL { cmd.args.push(arg.clone()) }
+    for arg in pmblood.curl.OPTIONS { cmd.args.push(arg.clone()) }
     for arg in ["30", "--header", "content-type: application/json", "--data-binary", "@$tmp/question.json", SERVICE] { cmd.args.push(arg.clone()) }
     let done = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => fail pmblood.Error { message: "could not run curl" },

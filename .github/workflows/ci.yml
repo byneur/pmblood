@@ -32,5 +32,7 @@ jobs:
         run: tests/shared-store.sh
       - name: Refuse hostile packages, lockfiles and repositories
         run: node tests/hostile.js
+      - name: Choose versions by hand and in random projects
+        run: node tests/choose.js 100
       - name: Install over a network that breaks
         run: tests/broken-network.sh

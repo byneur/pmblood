@@ -1,0 +1,54 @@
+namespace pmblood.registry
+
+const ANSWER: str = "{\"name\":\"a\",\"dist-tags\":{\"latest\":\"1.1.0\",\"next\":\"2.0.0-1\"},\"versions\":{\"1.0.0\":{\"name\":\"a\",\"version\":\"1.0.0\",\"devDependencies\":{\"no\":\"1\"},\"dependencies\":{\"b\":\"^1\"},\"dist\":{\"shasum\":\"0\",\"tarball\":\"https://r/a.tgz\",\"signatures\":[{\"sig\":\"}]\\\"{\"}],\"integrity\":\"sha512-x\"}}, \"../1\":{}, \"1.1.0\" : { \"deprecated\" : \"use b\" , \"bin\" : \"x.js\" },\"2.0.0-1\":{}},\"modified\":\"2026-12-29T18:55:15.301Z\"}"
+
+test "reads versions, tags and the date of a package" {
+    let .Some(book) = read("a", ANSWER) else {
+        assert false
+        return
+    }
+    assert book.releases.len() == 3
+    assert book.tags.lookup("latest") == .Some("1.1.0")
+    assert book.changed == "20261229185515"
+    assert pmblood.npm.text(book.manifest(0).get("dist") ?? .Null, "tarball") == "https://r/a.tgz"
+    assert book.deprecated(0) == "" && book.deprecated(1) == "use b"
+    assert book.find("2.0.0-1") == .Some(2) && book.find("../1") is .None
+    let wants = pmblood.npm.package_wants(book.manifest(0))
+    assert wants.len() == 1 && wants[0].name == "b" && wants[0].range == "^1"
+}
+
+test "an answer that is cut, or about another package, is not one" {
+    assert read("b", ANSWER) is .None
+    for to in 0..ANSWER.len() { assert read("a", ANSWER[0..to]) is .None }
+    for text in ["[]", "{\"versions\":{}}", "{\"name\":\"a\" \"versions\":{}}", "{\"name\":\"a\",\"versions\":[]}", "{\"name\":\"a\",\"versions\":{\"1.0.0\":1}}"] {
+        assert read("a", text) is .None
+    }
+}
+
+test "dates compare as text, wherever they come from" {
+    assert stamp("2026-12-29T18:55:15.301Z") == "20261229185515"
+    assert stamp_of_header(" Tue, 29 Dec 2026 18:55:15 GMT") == "20261229185515"
+    assert stamp_of_header("Sat, 01 Feb 2025 00:00:00 GMT") == "20250201000000"
+    for text in ["", "yesterday", "Tue, 29 Foo 2026 18:55:15 GMT"] { assert stamp_of_header(text) == "" }
+    assert stamp("2026-12") == ""
+}
+
+test "each scope has its registry" {
+    let servers = configure(["registry=https://mine.example/npm/\n@me:registry = \"https://me.example\"\n; no\nfund=false"]) catch { pmblood.Error { .. } => Servers { url: "", scopes: Map.new() } }
+    assert servers.page("a") == "https://mine.example/npm/a"
+    assert servers.page("@me/a") == "https://me.example/@me%2fa"
+    assert servers.page("@you/a") == "https://mine.example/npm/@you%2fa"
+    let other = configure(["fund=false"]) catch { pmblood.Error { .. } => Servers { url: "", scopes: Map.new() } }
+    assert other.page("a") == "https://registry.npmjs.org/a"
+}
+
+test "commands stay inside the package" {
+    let manifest: std.json.Value = std.json.Value.parse("{\"bin\":{\"a\":\"./bin/a.js\",\"b\":\"../../b.js\",\"../c\":\"c.js\",\"d\":\"\"}}") ?? .Null
+    let found = bins("x", manifest)
+    let told = ""
+    for bin in found { told.push("${bin.name}=${bin.target} ") }
+    assert told == "a=bin/a.js b=b.js c=c.js "
+    let one: std.json.Value = std.json.Value.parse("{\"bin\":\"cli.js\"}") ?? .Null
+    let only = bins("@me/tool", one)
+    assert only.len() == 1 && only[0].name == "tool" && only[0].target == "cli.js"
+}

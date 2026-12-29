@@ -290,6 +290,39 @@ pub fn Range.admits(range: Range, v: Version) -> bool {
     false
 }
 
+/// Whether some version can be in both ranges.
+pub fn Range.meets(range: Range, other: Range) -> bool {
+    for mine in range.any_of {
+        for theirs in other.any_of {
+            // The highest start and the lowest end, and whether each is in.
+            let from: Option<Comparator> = .None
+            let to: Option<Comparator> = .None
+            for list in [mine.clone(), theirs.clone()] {
+                for c in list {
+                    if c.op != .Less && c.op != .LessEqual {
+                        let further = if from is .Some(known) { is_further(c, known, .Greater) } else { true }
+                        if further { from = .Some(c.clone()) }
+                    }
+                    if c.op != .Greater && c.op != .GreaterEqual {
+                        let further = if to is .Some(known) { is_further(c, known, .Less) } else { true }
+                        if further { to = .Some(c.clone()) }
+                    }
+                }
+            }
+            let (.Some(from), .Some(to)) = (from, to) else { return true }
+            let order = compare(from.version, to.version)
+            if order == .Less || order == .Equal && from.op != .Greater && to.op != .Less { return true }
+        }
+    }
+    false
+}
+
+/// Whether `c` leaves out more than `known` on the side of `way`.
+priv fn is_further(c: Comparator, known: Comparator, way: std.Ordering) -> bool {
+    let order = compare(c.version, known.version)
+    order == way || order == .Equal && (c.op == .Less || c.op == .Greater)
+}
+
 priv fn one_space(text: str) -> str {
     let out = std.bytes.Bytes.new()
     let gap = false

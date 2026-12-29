@@ -3,7 +3,7 @@ namespace pmblood.lock
 const EMPTY: str = "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="
 
 priv fn sample() -> str {
-    r#"pmblood.lock 1
+    r#"pmblood.lock 2
 
 project .
   needs old real@1.0.0 npm:real@^1
@@ -46,13 +46,13 @@ test "a lockfile says what each package is" {
     let lock = read(sample())?
     assert lock.packages[0].url == "https://registry.npmjs.org/real/-/real-1.0.0.tgz"
     assert lock.packages[0].bins[0].target == "cli/my real.js"
-    assert lock.packages[1].uses[1].to == 2
+    assert lock.packages[1].uses[1].to == .Some(2)
     assert lock.projects[0].wants[1].range == ">=2 <3"
 }
 
 test "hostile or damaged lockfiles are refused" {
     assert refusal("") .contains("cannot read")
-    assert refusal(sample().replace("pmblood.lock 1", "pmblood.lock 9")).contains("cannot read")
+    assert refusal(sample().replace("pmblood.lock 2", "pmblood.lock 9")).contains("cannot read")
     let changes: Vec<(str, str, str)> = [
         ("project packages/ui", "project ../ui", "line 9:"),
         ("project packages/ui", "project .", "line 9:"),
@@ -76,8 +76,8 @@ test "hostile or damaged lockfiles are refused" {
         if !answer.contains(why) { assert answer == why }
     }
     // Without its hash, a package could be anything.
-    assert refusal("pmblood.lock 1\n\nproject .\n\npackage a 1.0.0\n").contains("no sha512")
-    assert refusal("pmblood.lock 1\n\nproject .\n\npackage a 1.0.0\n  sha512 AAAA\n").contains("line 6")
+    assert refusal("pmblood.lock 2\n\nproject .\n\npackage a 1.0.0\n").contains("no sha512")
+    assert refusal("pmblood.lock 2\n\nproject .\n\npackage a 1.0.0\n  sha512 AAAA\n").contains("line 6")
 }
 
 test "paths cannot leave the project" {
@@ -106,7 +106,7 @@ test "integrity picks sha512 and decodes it" {
 
 priv fn source_refusal(name: str, version: str, url: str) -> str {
     try {
-        let lock = read("pmblood.lock 1\n\nproject .\n\npackage $name $version\n  url $url\n  sha512 $EMPTY\n")?
+        let lock = read("pmblood.lock 2\n\nproject .\n\npackage $name $version\n  url $url\n  sha512 $EMPTY\n")?
         check_source(lock.packages[0], [NPM.clone(), "other.example"])?
         "accepted"
     } catch { Error { message } => message }
@@ -135,7 +135,7 @@ test "a tarball must come from an allowed server and be the package and version 
 priv fn answer(wants: str, manifest: str) -> str {
     let folder = "{\"name\":\"w\",\"version\":\"2.0.0\"}"
     try {
-        let lock = read("pmblood.lock 1\n\nproject .\n$wants\nproject packages/w\n\npackage a 1.0.0\n  sha512 $EMPTY\n\npackage b 1.0.0\n  sha512 $EMPTY\n")?
+        let lock = read("pmblood.lock 2\n\nproject .\n$wants\nproject packages/w\n\npackage a 1.0.0\n  sha512 $EMPTY\n\npackage b 1.0.0\n  sha512 $EMPTY\n")?
         let docs: Vec<std.json.Value> = [std.json.Value.parse(manifest)?, std.json.Value.parse(folder)?]
         check_in_sync(lock, docs)?
         "same"
@@ -186,7 +186,7 @@ test "names cannot send commands to the terminal" {
 }
 
 test "tools that cannot leave the project are recognised" {
-    let source = "pmblood.lock 1\n\nproject .\n  needs WANT ^1\n\npackage next 16.0.0\n"
+    let source = "pmblood.lock 2\n\nproject .\n  needs WANT ^1\n\npackage next 16.0.0\n"
     assert needs_local(source.replace("WANT", "next 16.5.3")) == "next"
     assert needs_local(source.replace("WANT", "expo 54.0.0")) == "expo"
     for other in ["next 14.2.35", "react 19.0.0", "next-auth 16.0.0"] { assert needs_local(source.replace("WANT", other)) == "" }

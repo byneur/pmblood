@@ -1,0 +1,87 @@
+/// `"overrides"` in the main package.json, by npm's rules: which version some packages get instead of
+/// the one that others ask for.
+namespace pmblood.overrides
+
+/// One key of `"overrides"` and what is inside it. The first one stands for the whole field.
+priv struct Rule {
+    name: str
+    /// `^1` in `"react@^1"`, or "*".
+    only_for: str
+    /// What to ask for instead, or "*" to change nothing.
+    value: str
+    above: Option<u64>
+    inside: Vec<u64>
+}
+
+pub struct Rules {
+    rules: Vec<Rule>
+}
+
+/// How deep the rules can be. Nobody writes more than two or three levels.
+const DEEPEST: u64 = 32
+
+pub fn read(manifest: std.json.Value) -> Rules fails { pmblood.Error } {
+    let out = Rules { rules: [Rule { name: "", only_for: "*", value: "*", above: .None, inside: [] }] }
+    if manifest.get_view("overrides") is .Some(found) { collect(manifest, found, mut out, 0, 0)? }
+    out
+}
+
+priv fn collect(manifest: std.json.Value, found: std.json.Value, mut out: Rules, above: u64, depth: u64) fails { pmblood.Error } {
+    if depth > DEEPEST { fail pmblood.Error { message: "\"overrides\" in package.json has too many levels" } }
+    match found {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let key: str = keys.get(i).clone()
+            if key == "." { continue }
+            let name = pmblood.spec.name_of(key)
+            if !pmblood.lock.is_name(name) { fail pmblood.Error { message: "\"overrides\" in package.json has a strange name: ${pmblood.lock.printable(key)}" } }
+            let only_for: str = if key.len() > name.len() + 1 { key[name.len() + 1..key.len()].clone() } else { "*" }
+            let value = values.get(i)
+            let text = value.as_str() ?? pmblood.npm.text(value, ".")
+            if text.starts_with("$") {
+                text = pmblood.spec.direct(manifest, text[1..text.len()])
+                if text.is_empty() { fail pmblood.Error { message: "\"overrides\" in package.json gives $name the version of something that package.json does not ask for" } }
+            }
+            if text.is_empty() { text = only_for.clone() }
+            let place = out.rules.len()
+            out.rules.push(Rule { name, only_for, value: move text, above: .Some(above), inside: [] })
+            out.rules[above].inside.push(place)
+            collect(manifest, value, mut out, place, depth + 1)?
+        },
+        _ => (),
+    }
+}
+
+/// Which rule decides what a package under the rule `under` gets when it asks for `name`, and what to
+/// ask for instead of `range`. The nearest one wins.
+pub fn Rules.find(rules: Rules, under: u64, name: str, range: str) -> (u64, str) {
+    if rules.rules.len() == 1 { return (0, range.clone()) }
+    let at: Option<u64> = .Some(under)
+    while at is .Some(n) {
+        let near = rules.rules[n].inside.clone()
+        // Inside the rule for a package, the rule goes on for the package itself.
+        if n != 0 { near.push(n) }
+        for i in near {
+            let rule = rules.rules[i]
+            if rule.name != name || !applies(rule.only_for, name, range) { continue }
+            return (i, if rule.value == "*" { range.clone() } else { rule.value.clone() })
+        }
+        at = rules.rules[n].above
+    }
+    (under, range.clone())
+}
+
+/// The rule to look in for what a package uses. One with nothing inside is like the one above it, and
+/// then the package is the same as anywhere else.
+pub fn Rules.scope(rules: Rules, n: u64) -> u64 {
+    if n != 0 && rules.rules[n].inside.is_empty() { rules.rules[n].above ?? 0 } else { n }
+}
+
+priv fn applies(only_for: str, name: str, range: str) -> bool {
+    if only_for == "*" { return true }
+    let asked = match pmblood.spec.read(name, range) {
+        .Registry { range: asked, .. } => asked,
+        _ => return true,
+    }
+    let (.Some(rule), .Some(wanted)) = (pmblood.semver.range(only_for), pmblood.semver.range(if asked.is_empty() { "*" } else { asked })) else { return true }
+    rule.meets(wanted)
+}

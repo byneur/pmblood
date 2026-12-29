@@ -1,0 +1,90 @@
+/// Runs curl, which does the TLS because Blood's own is unaudited.
+namespace pmblood.curl
+
+/// The options for every request, before the seconds to wait for a connection. curl ignores
+/// ~/.curlrc, speaks only https, even after a redirect, and gives up on a file over 1 GiB or one
+/// that stops for a minute.
+pub const OPTIONS: [str; 20] = [
+    "--disable", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--http2",
+    "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--max-filesize", "1073741824",
+    "--speed-limit", "1", "--speed-time", "60", "--connect-timeout",
+]
+
+/// What `run` says of a file that arrived. For the others it is the HTTP status.
+pub const DONE: str = "done"
+
+/// Whether asking again would not help, from curl's exit code and the HTTP status: the file is
+/// over the size limit (63), or the server said no (22) for a reason other than being busy.
+pub fn is_final(code: str, status: str) -> bool {
+    code == "63" || code == "22" && status.starts_with("4") && status != "408" && status != "425" && status != "429"
+}
+
+/// Asks for the `count` files in `config`, which goes to the file `path`, with one curl process and
+/// over one HTTP/2 connection if the server has it. Tells `each` the number of a file as soon as it
+/// arrives or fails, and what happened; it answers how to call it in an error, or "" if a failure is
+/// fine. Returns what went wrong, or "". What may work later is a problem only in the `last` attempt.
+/// curl reports each file on a line `done EXITCODE NUMBER STATUS`, after its own message if it failed.
+pub fn run(path: str, config: str, more: Vec<str>, count: u64, last: bool, each: (u64, str) -> str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try { watch(path, config, more, count, last, each)? } catch {
+        std.sys.IoError { path: which, kind } => "could not run curl, which pmblood needs to download packages ($which: $kind)",
+    }
+}
+
+priv fn watch(path: str, config: str, more: Vec<str>, count: u64, last: bool, each: (u64, str) -> str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    std.sys.write_text(path, config)?
+    let cmd = std.sys.command("curl")
+    for arg in OPTIONS { cmd.args.push(arg.clone()) }
+    for arg in ["10", "--parallel", "--parallel-max", "128", "--write-out", "%{stderr}done %{exitcode} %{urlnum} %{http_code}\n"] {
+        cmd.args.push(arg.clone())
+    }
+    for arg in more { cmd.args.push(arg.clone()) }
+    cmd.args.push("--config")
+    cmd.args.push(path.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    let pending = std.bytes.Bytes.new()
+    let reason = ""
+    let failure = ""
+    let failed: u64 = 0
+    // Failures that the caller expected.
+    let fine: u64 = 0
+    let refused = false
+    let outcome = try {
+        while child.read_stderr_some(mut pending)? > 0 {
+            let text = pending.to_str() ?? ""
+            let end: u64 = 0
+            for line in text.split("\n") {
+                if end + line.len() >= text.len() { break }
+                end += line.len() + 1
+                let words = line.split(" ")
+                if words.len() != 4 || words[0] != "done" {
+                    reason = line.clone()
+                    continue
+                }
+                let number: Option<u64> = try std.num.parse_u64(words[2])
+                let .Some(n) = number else { continue }
+                if n >= count { continue }
+                let label = each(n, if words[1] == "0" { DONE } else { words[3] })
+                if words[1] == "0" { continue }
+                if label.is_empty() { fine += 1; continue }
+                failed += 1
+                let final = is_final(words[1], words[3])
+                if failure.is_empty() || final && !refused { failure = "could not download $label: $reason" }
+                refused = refused || final
+            }
+            let rest: str = text[end..text.len()].clone()
+            pending.clear()
+            pending.push_str(rest)
+        }
+    }
+    let status = std.sys.IoChild.wait(move child)?
+    outcome?
+    if status is .Code(0) || !refused && !last { return "" }
+    if failed == 0 { return if fine > 0 { "" } else { "curl stopped before it finished: $reason" } }
+    if failed == 1 { failure } else { "$failure (and ${failed - 1} more)" }
+}

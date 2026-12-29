@@ -63,7 +63,7 @@ function project(folder, manifest, lock, packages) {
   const dir = path.join(work, folder)
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(manifest))
-  let out = `pmblood.lock 1\n\nproject .\n${lock}`
+  let out = `pmblood.lock 2\n\nproject .\n${lock}`
   for (const [name, version, what, more = ""] of packages) {
     const url = `https://${host}/${encodeURIComponent(what).replace(/%/g, "=")}/${name}/-/${name}-${version}.tgz`
     out += `\npackage ${name} ${version}\n  url ${url}\n  sha512 ${digest(served[what] || Buffer.alloc(0))}\n${more}`

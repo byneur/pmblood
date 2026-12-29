@@ -1,4 +1,4 @@
-/// `pmblood run`, `exec` and `rebuild`, and the commands that let npm choose versions.
+/// `pmblood run`, `exec` and `rebuild`.
 namespace pmblood.run
 
 /// The scripts in package.json, one on each line.
@@ -84,32 +84,6 @@ priv fn shell(line: str, event: str, args: Vec<str>)
     std.sys.exec_replace("/bin/sh", argv, env) catch {
         std.os.Errno { code } => fail pmblood.Error { message: "could not start /bin/sh (error $code)" },
     }
-}
-
-/// How long a version must have been public before `add` and `update` accept it. Most hijacked
-/// packages are found and removed within hours.
-const WAIT_NS: i64 = 86_400_000_000_000
-
-/// Runs npm to change package.json and package-lock.json only: it installs nothing and runs no
-/// package's code. npm chooses the versions; pmblood does the rest.
-pub fn npm(dir: str, args: Vec<str>, now: bool)
-    needs { std.sys.Process, std.sys.Clock }
-    fails { pmblood.Error }
-{
-    let cmd = std.sys.command("npm")
-    cmd.cwd = dir.clone()
-    cmd.stdout = .Null
-    cmd.stderr = .Inherit
-    for arg in args { cmd.args.push(arg.clone()) }
-    for arg in ["--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"] { cmd.args.push(arg.clone()) }
-    if !now {
-        let today = std.sys.Clock.wall()
-        cmd.args.push("--before=${std.time.format_rfc3339(std.time.Timestamp { ns: today.ns - WAIT_NS })}")
-    }
-    let done = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail pmblood.Error { message: "could not run npm, which chooses the versions for this command" },
-    }
-    if !(done.status is .Code(0)) { fail pmblood.Error { message: "npm could not do it; nothing was installed" } }
 }
 
 /// Written next to a package whose install scripts have run, so `pmblood verify` knows that its

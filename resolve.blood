@@ -1,0 +1,461 @@
+/// Chooses a version of everything that the projects use, directly or not, and which copy of it each
+/// package gets. What was chosen before stays while it is still an answer, so a change to one
+/// dependency does not move the others.
+///
+/// First it follows what packages ask for, level by level, so the registry is asked about many at
+/// once. Then come the peers: a package gets the one that the package that uses it has, or the next
+/// one up, or the project. What nobody has is added to the project, as npm does.
+namespace pmblood.resolve
+
+/// The main project, whose path is "", or one of its workspaces.
+pub struct Member {
+    pub path: str
+    pub manifest: std.json.Value
+}
+
+pub struct Request {
+    pub members: Vec<Member>
+    /// What was chosen before, if anything.
+    pub before: pmblood.lock.Lock
+    /// Packages that forget what was chosen before.
+    pub forget: Vec<str>
+    pub forget_all: bool = false
+    /// What the main project asks for by these names gets the newest version, whatever there was.
+    pub renew: Vec<str>
+    /// Accept versions published just now.
+    pub now: bool = false
+    pub hosts: Vec<str>
+    pub servers: pmblood.registry.Servers
+}
+
+pub struct Answer {
+    pub lock: pmblood.lock.Lock
+    /// What the user should know, one line each.
+    pub notes: Vec<str>
+}
+
+/// A version of a package, from the registry or from what was chosen before.
+priv struct Known {
+    package: pmblood.lock.Package
+    version: pmblood.semver.Version
+    wants: Vec<pmblood.lock.Want>
+}
+
+/// A version as the registry describes it.
+priv struct Draft {
+    package: pmblood.lock.Package
+    wants: Vec<pmblood.lock.Want>
+    /// Why pmblood does not take it, or "".
+    problem: str
+}
+
+/// A project, or a version that something uses. The projects come first.
+priv struct Node {
+    /// Its place in `Work.known`. For projects it means nothing.
+    known: u64
+    wants: Vec<pmblood.lock.Want>
+    /// The names of `wants` as numbers.
+    ids: Vec<u64>
+    /// Which node each want gets. Peers get theirs later: it depends on who uses the package.
+    uses: Vec<Option<u64>>
+    /// Where to look in the overrides.
+    rule: u64
+    /// The first one that asked for it.
+    from: u64
+}
+
+/// A want that needs an answer.
+priv struct Ask {
+    node: u64
+    want: u64
+    /// The name in the registry.
+    name: str
+    /// It must be in all of them. More than one only for peers.
+    ranges: Vec<str>
+    /// The rule for what the answer uses.
+    rule: u64
+    /// Answers from before that come first.
+    first: Vec<u64>
+    renew: bool = false
+    /// The project can do without it.
+    can_miss: bool = false
+}
+
+priv struct Work {
+    request: Request
+    rules: pmblood.overrides.Rules
+    tmp: str
+    /// How many nodes are projects.
+    projects: u64
+    /// How many wants each project has of its own. After them come the peers that nobody has.
+    own: Vec<u64>
+    known: Vec<Known>
+    by_label: Map<str, u64>
+    by_name: Map<str, Vec<u64>>
+    /// What `name@version>asked` or `path>asked` got before, and with what range.
+    earlier: Map<str, Vec<(u64, str)>>
+    nodes: Vec<Node>
+    by_version: Map<str, u64>
+    names: Map<str, u64>
+    books: Vec<pmblood.registry.Book>
+    by_book: Map<str, u64>
+    /// Why there is no book about a package, or "" if the registry does not know it.
+    without: Map<str, str>
+    /// What each version of `books` that was needed is.
+    drafts: Map<str, Draft>
+    /// When each version was published, if it was asked.
+    dates: Map<str, str>
+    /// No later than this, as `pmblood.registry.stamp` writes it, or "" to accept everything.
+    until: str
+    notes: Vec<str>
+}
+
+/// How long a version must have been public before pmblood takes it. Most hijacked packages are found
+/// and removed within hours.
+const WAIT_NS: i64 = 86_400_000_000_000
+
+/// Chooses. `tmp` is an empty folder for what the registry answers.
+pub fn run(move request: Request, tmp: str) -> Answer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { pmblood.Error }
+{
+    let until = if request.now { "" } else {
+        pmblood.registry.stamp(std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns - WAIT_NS }))
+    }
+    let rules = pmblood.overrides.read(request.members[0].manifest)?
+    let work = Work {
+        projects: request.members.len(), request: move request, rules, tmp: tmp.clone(), own: [], known: [], by_label: Map.new(),
+        by_name: Map.new(), earlier: Map.new(), nodes: [], by_version: Map.new(), names: Map.new(), books: [], by_book: Map.new(),
+        without: Map.new(), drafts: Map.new(), dates: Map.new(), until, notes: [],
+    }
+    remember(mut work)
+    let queue = start(mut work)?
+    while !queue.is_empty() {
+        while !queue.is_empty() { queue = answer(mut work, queue)? }
+        queue = lost_peers(mut work)
+    }
+    let lock = connect(mut work)?
+    Answer { lock, notes: move work.notes }
+}
+
+priv fn number(mut work: Work, name: str) -> u64 {
+    let next = work.names.len()
+    let id = work.names.lookup(name) ?? next
+    if id == next { work.names.insert(name.clone(), next) }
+    id
+}
+
+/// Takes from the old lockfile the versions that still count.
+priv fn remember(mut work: Work) {
+    if work.request.forget_all { return }
+    let place: Vec<Option<u64>> = []
+    let old = work.request.before.clone()
+    for p in old.packages {
+        if work.request.forget.contains(p.name) {
+            place.push(.None)
+            continue
+        }
+        let wants: Vec<pmblood.lock.Want> = []
+        for edge in p.uses { wants.push(pmblood.lock.Want { kind: edge.kind, name: edge.name.clone(), range: edge.range.clone(), to: .Nothing }) }
+        place.push(try learn(mut work, pmblood.lock.Package { uses: [], copy: 1, ..p.clone() }, move wants))
+    }
+    for p in old.packages {
+        for edge in p.uses {
+            if edge.to is .Some(to) && place[to] is .Some(known) { work.earlier.push_entry("${p.name}@${p.version}>${edge.name}", (known, edge.range.clone())) }
+        }
+    }
+    for project in old.projects {
+        for want in project.wants {
+            if want.to is .Package(to) && place[to] is .Some(known) { work.earlier.push_entry("${project.path}>${want.name}", (known, want.range.clone())) }
+        }
+    }
+}
+
+/// The place of a version in `known`, which it adds if it is new.
+priv fn learn(mut work: Work, move package: pmblood.lock.Package, move wants: Vec<pmblood.lock.Want>) -> u64 fails { pmblood.Error } {
+    let label = "${package.name}@${package.version}"
+    if work.by_label.lookup(label) is .Some(n) { return n }
+    let .Some(version) = pmblood.semver.parse(package.version) else {
+        fail pmblood.Error { message: "${package.name} has a version that npm does not understand: ${package.version}" }
+    }
+    let n = work.known.len()
+    work.by_label.insert(move label, n)
+    work.by_name.push_entry(package.name.clone(), n)
+    work.known.push(Known { package: move package, version, wants: move wants })
+    n
+}
+
+/// Adds the projects and returns what they ask for. Peers go last, to get the same as the others.
+priv fn start(mut work: Work) -> Vec<Ask> fails { pmblood.Error } {
+    let (first, last): (Vec<Ask>, Vec<Ask>) = ([], [])
+    let folders: Map<str, u64> = Map.new()
+    for i in 1..work.projects { folders.insert(pmblood.npm.text(work.request.members[i].manifest, "name"), i) }
+    for n in 0..work.projects {
+        let wants = pmblood.npm.wants(work.request.members[n].manifest)
+        let file = file_of(work, n)
+        work.own.push(wants.len())
+        add_node(mut work, 0, wants, 0, n)
+        for w in 0..wants.len() {
+            let want = wants[w].clone()
+            if !pmblood.lock.is_name(want.name) { fail pmblood.Error { message: "$file asks for a package with an unsafe name: ${want.name}" } }
+            let (rule, range) = work.rules.find(0, want.name, want.range)
+            if n == 0 && range != want.range {
+                fail pmblood.Error { message: "$file asks for ${want.name}@${want.range}, but its \"overrides\" says $range" }
+            }
+            if folders.lookup(want.name) is .Some(there) && is_folder(work, there, want.name, range) {
+                let path: str = work.request.members[there].path.clone()
+                if there != n { work.nodes[n].wants[w].to = .Folder(path) }
+                continue
+            }
+            // npm does not install the optional peers of a project either.
+            if want.kind == .IfPresent { continue }
+            let .Registry { name, range } = pmblood.spec.read(want.name, range) else {
+                fail pmblood.Error { message: "$file asks for ${want.name}@$range; pmblood does not support git, file or web dependencies yet" }
+            }
+            let ask = Ask {
+                node: n, want: w, name, ranges: [range], rule, first: earlier(work, "${work.request.members[n].path}>${want.name}", want.range),
+                renew: n == 0 && work.request.renew.contains(want.name), can_miss: want.kind == .Optional,
+            }
+            if want.kind == .Peer { last.push(move ask) } else { first.push(move ask) }
+        }
+    }
+    first.append_move(move last)
+    first
+}
+
+priv fn file_of(work: Work, project: u64) -> str {
+    let path = work.request.members[project].path.clone()
+    if path.is_empty() { "package.json" } else { "$path/package.json" }
+}
+
+/// Whether the workspace number `there` is what someone who asks for `name` gets.
+priv fn is_folder(work: Work, there: u64, name: str, range: str) -> bool {
+    let version = pmblood.npm.text(work.request.members[there].manifest, "version")
+    match pmblood.spec.read(name, range) {
+        .Workspace(_) => true,
+        .Registry { name: real, range: asked } => real == name && (version.is_empty() || pmblood.spec.accepts(asked, version)),
+        .Other => false,
+    }
+}
+
+priv fn add_node(mut work: Work, known: u64, wants: Vec<pmblood.lock.Want>, rule: u64, from: u64) {
+    let ids: Vec<u64> = []
+    let uses: Vec<Option<u64>> = []
+    for want in wants {
+        ids.push(number(mut work, want.name))
+        uses.push(.None)
+    }
+    work.nodes.push(Node { known, wants: wants.clone(), ids: move ids, uses: move uses, rule, from })
+}
+
+/// What `who` got before for a name, if it asked for the same or for something that the same answers.
+priv fn earlier(work: Work, who: str, range: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (known, asked) in work.earlier.lookup(who) ?? [] {
+        // Only the registry knows what a tag means now, so the answer stays while the question does.
+        if asked == range || pmblood.semver.range(range) is .Some(_) { out.push(known) }
+    }
+    out
+}
+
+/// Whether a version is in all the ranges. A tag has no answer here.
+priv fn fits(known: Known, ranges: Vec<str>) -> bool {
+    for range in ranges {
+        if pmblood.spec.is_any(range) { continue }
+        let .Some(asked) = pmblood.semver.range(range) else { return false }
+        if !asked.admits(known.version) { return false }
+    }
+    true
+}
+
+/// An answer that needs no registry: what it was before, or the newest that is already used.
+priv fn settled(work: Work, ask: Ask) -> Option<u64> {
+    if ask.renew { return .None }
+    let is_tag = ask.ranges.len() == 1 && !pmblood.spec.is_any(ask.ranges[0]) && pmblood.semver.range(ask.ranges[0]) is .None
+    for n in ask.first {
+        if work.known[n].package.name == ask.name && (is_tag || fits(work.known[n], ask.ranges)) { return .Some(n) }
+    }
+    let best: Option<u64> = .None
+    let .Some(all) = work.by_name.get_view(ask.name) else { return .None }
+    for n in all {
+        if !fits(work.known[n], ask.ranges) { continue }
+        let better = if best is .Some(b) { pmblood.semver.compare(work.known[n].version, work.known[b].version) == .Greater } else { true }
+        if better { best = .Some(n) }
+    }
+    best
+}
+
+/// Answers one level and returns what the answers ask for.
+priv fn answer(mut work: Work, queue: Vec<Ask>) -> Vec<Ask>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { pmblood.Error }
+{
+    let open: Vec<u64> = []
+    for i in 0..queue.len() { if settled(work, queue[i]) is .None { open.push(i) } }
+    gather(mut work, queue, open)
+    let next: Vec<Ask> = []
+    for ask in queue {
+        let found: Option<u64> = if settled(work, ask) is .Some(n) { .Some(n) } else { from_registry(mut work, ask)? }
+        let .Some(known) = found else { continue }
+        let node = place(mut work, known, ask, mut next)?
+        work.nodes[ask.node].uses[ask.want] = .Some(node)
+    }
+    next
+}
+
+/// Whether a version is known to be from the last hours. One without a date could be.
+priv fn is_too_new(work: Work, book: u64, n: u64) -> bool {
+    if work.until.is_empty() { return false }
+    let .Some(date) = work.dates.lookup("${work.books[book].name}@${work.books[book].releases[n].text}") else { return false }
+    date.is_empty() || date > work.until
+}
+
+/// The best version for all the ranges. If they have none in common, as happens with peers, the best
+/// one for the first of them that has any.
+priv fn choose(work: Work, b: u64, ranges: Vec<str>, now: bool = false) -> Option<u64> {
+    if pick(work, b, ranges, now) is .Some(n) { return .Some(n) }
+    if ranges.len() > 1 {
+        for range in ranges { if pick(work, b, [range.clone()], now) is .Some(n) { return .Some(n) } }
+    }
+    .None
+}
+
+/// The version that npm would choose: the one with the tag, the latest if it is in the range, or the
+/// newest in the range. Those that their author discourages go last. With `now`, none has to wait.
+priv fn pick(work: Work, b: u64, ranges: Vec<str>, now: bool) -> Option<u64> {
+    let book = work.books[b]
+    let asked: Vec<pmblood.semver.Range> = []
+    for range in ranges {
+        if pmblood.spec.is_any(range) { continue }
+        if pmblood.semver.range(range) is .Some(good) {
+            asked.push(good)
+            continue
+        }
+        if ranges.len() > 1 { continue }
+        let tagged = book.tags.lookup(range)?
+        let n = book.find(tagged)?
+        if now || !is_too_new(work, b, n) { return .Some(n) }
+        asked.push(pmblood.semver.range("<=$tagged")?)
+    }
+    let latest: Option<u64> = if book.tags.lookup("latest") is .Some(tagged) { book.find(tagged) } else { .None }
+    if latest is .Some(n) && admits(asked, book.releases[n].version) && (now || !is_too_new(work, b, n)) && book.deprecated(n).is_empty() { return .Some(n) }
+    // Asking for anything is not asking for a beta.
+    if asked.is_empty() { asked.push(pmblood.semver.range("*")?) }
+    let good: Vec<u64> = []
+    for n in 0..book.releases.len() { if admits(asked, book.releases[n].version) && (now || !is_too_new(work, b, n)) { good.push(n) } }
+    good.sort_by { x, y => pmblood.semver.compare(book.releases[y].version, book.releases[x].version) }
+    for n in good { if book.deprecated(n).is_empty() { return .Some(n) } }
+    if good.is_empty() { .None } else { .Some(good[0]) }
+}
+
+priv fn admits(ranges: Vec<pmblood.semver.Range>, version: pmblood.semver.Version) -> bool {
+    for range in ranges { if !range.admits(version) { return false } }
+    true
+}
+
+/// The answer to an ask that nothing known answers. What can miss does so only if it does not exist:
+/// for any other reason, the lockfile would be without it for ever and nobody would know.
+priv fn from_registry(mut work: Work, ask: Ask) -> Option<u64> fails { pmblood.Error } {
+    let asked = "${ask.name}@${std.text.join(ask.ranges, " and ")}"
+    let .Some(b) = work.by_book.lookup(ask.name) else {
+        let host = pmblood.lock.host_of(work.request.servers.page(ask.name))
+        if !work.request.hosts.contains(host) {
+            fail pmblood.Error { message: "${ask.name} comes from $host, which is not allowed; if you trust it, add: --allow-host $host" }
+        }
+        let problem = work.without.lookup(ask.name) ?? ""
+        if !problem.is_empty() { fail pmblood.Error { message: problem } }
+        if ask.can_miss { return .None }
+        fail pmblood.Error { message: "the registry has no ${ask.name}, which ${path_to(work, ask.node)} asks for" }
+    }
+    let .Some(n) = choose(work, b, ask.ranges) else {
+        let wait = if choose(work, b, ask.ranges, true) is .Some(n) { "; ${why_wait(work, b, n)}, and --now accepts it" } else { "" }
+        if ask.can_miss && wait.is_empty() { return .None }
+        fail pmblood.Error { message: "no version of $asked, which ${path_to(work, ask.node)} asks for$wait" }
+    }
+    let version: str = work.books[b].releases[n].text.clone()
+    let label = "${ask.name}@$version"
+    if work.by_label.lookup(label) is .Some(known) { return .Some(known) }
+    if ask.node == 0 { tell_wait(mut work, b, n) }
+    let draft = draft_of(mut work, b, n)
+    if !draft.problem.is_empty() {
+        if !ask.can_miss { fail pmblood.Error { message: draft.problem } }
+        work.notes.push("left out an optional package: ${draft.problem}")
+        return .None
+    }
+    .Some(learn(mut work, draft.package.clone(), draft.wants.clone())?)
+}
+
+/// Reads what a version is, once.
+priv fn draft_of(mut work: Work, b: u64, n: u64) -> Draft {
+    let label = "${work.books[b].name}@${work.books[b].releases[n].text}"
+    if work.drafts.lookup(label) is .Some(known) { return known }
+    let manifest = work.books[b].manifest(n)
+    let draft = try {
+        let package = pmblood.registry.package(work.books[b], n, manifest)?
+        pmblood.lock.check_source(package, work.request.hosts)?
+        Draft { package, wants: pmblood.npm.package_wants(manifest), problem: "" }
+    } catch {
+        pmblood.lock.Error { message } => Draft {
+            package: pmblood.lock.Package { name: "", version: "", url: "", sha512: "", os: [], cpu: [], libc: [], bins: [], uses: [] }, wants: [], problem: message,
+        },
+    }
+    for want in draft.wants {
+        if !pmblood.lock.is_name(want.name) { draft.problem = "$label asks for a package with an unsafe name: ${want.name}" }
+    }
+    work.drafts.insert(move label, draft.clone())
+    draft
+}
+
+priv fn why_wait(work: Work, b: u64, n: u64) -> str {
+    let label = "${work.books[b].name} ${work.books[b].releases[n].text}"
+    let date = work.dates.lookup("${work.books[b].name}@${work.books[b].releases[n].text}") ?? ""
+    if date.is_empty() { "the registry did not say when $label was published" } else { "$label was published less than 24 hours ago" }
+}
+
+/// Says why the project does not get the latest version.
+priv fn tell_wait(mut work: Work, b: u64, n: u64) {
+    let .Some(tagged) = work.books[b].tags.lookup("latest") else { return }
+    let .Some(latest) = work.books[b].find(tagged) else { return }
+    if latest == n || !is_too_new(work, b, latest) { return }
+    work.notes.push("${why_wait(work, b, latest)}, so pmblood chose ${work.books[b].releases[n].text}; --now accepts it")
+}
+
+/// `package.json > webpack > terser`
+priv fn path_to(work: Work, node: u64) -> str {
+    let names: Vec<str> = []
+    let at = node
+    while at >= work.projects {
+        names.push(work.known[work.nodes[at].known].package.name.clone())
+        at = work.nodes[at].from
+    }
+    names.push(file_of(work, at))
+    let out: Vec<str> = []
+    for i in 0..names.len() { out.push(names[names.len() - 1 - i].clone()) }
+    std.text.join(out, " > ")
+}
+
+/// The node for a version under a rule. A new one asks for what it uses.
+priv fn place(mut work: Work, known: u64, ask: Ask, mut next: Vec<Ask>) -> u64 fails { pmblood.Error } {
+    let rule = work.rules.scope(ask.rule)
+    let key = "$known $rule"
+    if work.by_version.lookup(key) is .Some(node) { return node }
+    let node = work.nodes.len()
+    work.by_version.insert(move key, node)
+    let wants = work.known[known].wants.clone()
+    add_node(mut work, known, wants, rule, ask.node)
+    let label = "${work.known[known].package.name}@${work.known[known].package.version}"
+    for w in 0..wants.len() {
+        let want = wants[w].clone()
+        if want.kind != .Needs && want.kind != .Optional { continue }
+        let (inside, range) = work.rules.find(rule, want.name, want.range)
+        let .Registry { name, range } = pmblood.spec.read(want.name, range) else {
+            if want.kind == .Optional { continue }
+            fail pmblood.Error { message: "$label asks for ${want.name}@$range; pmblood does not support git, file or web dependencies yet" }
+        }
+        next.push(Ask {
+            node, want: w, name, ranges: [range], rule: inside, first: earlier(work, "$label>${want.name}", want.range),
+            can_miss: want.kind == .Optional,
+        })
+    }
+    node
+}

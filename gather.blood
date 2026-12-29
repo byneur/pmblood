@@ -1,0 +1,241 @@
+/// Gets from the registry what the resolver will need. As soon as it knows about a package, it guesses
+/// which version will be chosen and asks about what that version uses, without waiting for the rest.
+/// A wrong guess only costs a question: the answers are not used in the order they come.
+namespace pmblood.resolve
+
+/// How many curls can run at once. Each one asks about many packages.
+const ASKERS: u64 = 6
+
+priv struct Question {
+    /// How to call it in an error.
+    label: str
+    url: str
+}
+
+/// Questions for one curl.
+priv struct Errand {
+    /// The names of the packages, or the labels of the versions whose date is wanted.
+    names: Vec<str>
+    questions: Vec<Question>
+    dates: bool
+    folder: str
+}
+
+priv enum News {
+    Book { name: str, book: Option<pmblood.registry.Book> }
+    Date { label: str, date: str }
+    /// There is no answer, and why. Nothing is said of what the registry does not know.
+    Nothing { name: str, reason: str, date: bool }
+    /// An errand ended.
+    Free
+}
+
+/// A file to read.
+priv struct Paper {
+    name: str
+    path: str
+}
+
+priv struct Desk {
+    /// Names and ranges that were looked at.
+    seen: Set<str>
+    /// Ranges that wait for the book of a package.
+    waiting: Map<str, Vec<Vec<str>>>
+    /// The same for the date of a version.
+    unsure: Map<str, Vec<(u64, Vec<str>)>>
+    asked: Set<str>
+    /// The versions that will probably be chosen, by name.
+    guesses: Map<str, Vec<u64>>
+    books: Errand
+    dates: Errand
+    errands: u64 = 0
+}
+
+priv fn empty_errand(dates: bool) -> Errand { Errand { names: [], questions: [], dates, folder: "" } }
+
+/// Gets the books and the dates to answer these asks and, with luck, all that come after.
+priv fn gather(mut work: Work, queue: Vec<Ask>, open: Vec<u64>)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let desk = Desk {
+        seen: Set.new(), waiting: Map.new(), unsure: Map.new(), asked: Set.new(), guesses: Map.new(), books: empty_errand(false), dates: empty_errand(true),
+    }
+    for i in open { consider(mut work, mut desk, queue[i].name, queue[i].ranges) }
+    if desk.books.names.is_empty() && desk.dates.names.is_empty() { return }
+
+    let errands: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
+    let papers: std.sync.Channel<Paper> = std.sync.Channel.unbounded()
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    let base = "${work.tmp}/${work.books.len()}"
+    scope {
+        let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for _ in 0..ASKERS { helpers.push(fork { run_errands(errands, papers, news) }) }
+        for _ in 0..std.tasks.Tasks.width() { helpers.push(fork { read_papers(papers, news) }) }
+        let busy: u64 = 0
+        let left: u64 = 0
+        loop {
+            for dates in [false, true] {
+                let ready = if dates { desk.dates.names.len() } else { desk.books.names.len() }
+                if ready == 0 || busy == ASKERS { continue }
+                let next = if dates { std.mem.replace(mut desk.dates, empty_errand(true)) } else { std.mem.replace(mut desk.books, empty_errand(false)) }
+                next.folder = "$base-${desk.errands}"
+                desk.errands += 1
+                busy += 1
+                left += ready
+                let _ = errands.send(move next)
+            }
+            if busy == 0 && left == 0 { break }
+            let one = news.recv() catch { std.sync.ChannelClosed { .. } => break }
+            match move one {
+                .Free => busy -= 1,
+                .Book { name, book } => {
+                    left -= 1
+                    let .Some(book) = move book else {
+                        work.without.insert(name.clone(), "the registry's answer about $name is damaged")
+                        continue
+                    }
+                    let b = work.books.len()
+                    work.by_book.insert(name.clone(), b)
+                    work.books.push(move book)
+                    for ranges in desk.waiting.take_or(name, []) { look(mut work, mut desk, b, ranges) }
+                },
+                .Date { label, date } => {
+                    left -= 1
+                    work.dates.insert(label.clone(), date)
+                    for (b, ranges) in desk.unsure.take_or(label, []) { look(mut work, mut desk, b, ranges) }
+                },
+                .Nothing { name, reason, date } => {
+                    left -= 1
+                    // Without a date, a version is as good as new.
+                    if date { work.dates.insert(name, "") } else { work.without.insert(name, reason) }
+                },
+            }
+        }
+        std.sync.Channel.close(errands)
+        std.sync.Channel.close(papers)
+        for helper in move helpers { std.tasks.Task.join_ok(move helper) }
+    }
+    std.sync.Channel.release(move errands)
+    std.sync.Channel.release(move papers)
+    std.sync.Channel.release(move news)
+}
+
+/// Someone will ask for a version of `name` in all these ranges.
+priv fn consider(mut work: Work, mut desk: Desk, name: str, ranges: Vec<str>) {
+    if !desk.seen.insert("$name ${std.text.join(ranges, " ")}") { return }
+    if work.by_book.lookup(name) is .Some(b) {
+        look(mut work, mut desk, b, ranges)
+        return
+    }
+    if work.without.contains(name) || !pmblood.lock.is_name(name) { return }
+    let url = work.request.servers.page(name)
+    // `from_registry` complains if it is really needed.
+    if !work.request.hosts.contains(pmblood.lock.host_of(url)) { return }
+    desk.waiting.push_entry(name.clone(), ranges.clone())
+    if !desk.asked.insert(name.clone()) { return }
+    desk.books.questions.push(Question { label: "the versions of $name", url })
+    desk.books.names.push(name.clone())
+}
+
+/// Guesses the version for these ranges and goes on with what it uses.
+priv fn look(mut work: Work, mut desk: Desk, b: u64, ranges: Vec<str>) {
+    let .Some(n) = choose(work, b, ranges) else { return }
+    let name: str = work.books[b].name.clone()
+    let label = "$name@${work.books[b].releases[n].text}"
+    let recent = work.books[b].changed.is_empty() || work.books[b].changed > work.until
+    let draft = draft_of(mut work, b, n)
+    if !work.until.is_empty() && recent && !work.dates.contains(label) {
+        // If it is too new, `look` comes back here and chooses another one.
+        desk.unsure.push_entry(label.clone(), (b, ranges.clone()))
+        let url: str = draft.package.url.clone()
+        if draft.problem.is_empty() && desk.asked.insert(label.clone()) {
+            desk.dates.questions.push(Question { label: "the date of $label", url })
+            desk.dates.names.push(label.clone())
+        }
+    }
+    if !desk.seen.insert(move label) { return }
+    desk.guesses.push_entry(name, n)
+    for want in draft.wants {
+        if want.kind != .Needs && want.kind != .Optional { continue }
+        let (_, range) = work.rules.find(0, want.name, want.range)
+        let .Registry { name: asked, range } = pmblood.spec.read(want.name, range) else { continue }
+        if !is_covered(work, desk, asked, range) { consider(mut work, mut desk, asked, [range]) }
+    }
+}
+
+/// Whether a version that is already there, or probably will be, answers.
+priv fn is_covered(work: Work, desk: Desk, name: str, range: str) -> bool {
+    let ranges = [range.clone()].to_vec()
+    for n in work.by_name.lookup(name) ?? [] { if fits(work.known[n], ranges) { return true } }
+    let .Some(b) = work.by_book.lookup(name) else { return false }
+    let asked = pmblood.semver.range(range)
+    for n in desk.guesses.lookup(name) ?? [] {
+        if pmblood.spec.is_any(range) || asked is .Some(good) && good.admits(work.books[b].releases[n].version) { return true }
+    }
+    false
+}
+
+priv fn run_errands(errands: std.sync.Channel<Errand>, papers: std.sync.Channel<Paper>, news: std.sync.Channel<News>)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    loop {
+        let errand = errands.recv() catch { std.sync.ChannelClosed { .. } => return }
+        run_errand(errand, papers, news)
+        let _ = news.send(.Free)
+    }
+}
+
+/// Asks everything with one curl, and again for what does not arrive. Hands on each answer as soon as
+/// it is there.
+priv fn run_errand(errand: Errand, papers: std.sync.Channel<Paper>, news: std.sync.Channel<News>)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+{
+    let (folder, dates): (str, bool) = (errand.folder.clone(), errand.dates)
+    let more: Vec<str> = if dates { ["--head"] } else { ["--header", "accept: application/vnd.npm.install-v1+json", "--header", "accept-encoding: gzip"] }
+    let left: Vec<u64> = []
+    for n in 0..errand.names.len() { left.push(n) }
+    let problem = ""
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { path, kind } => problem = "cannot write $path: $kind" }
+    for attempt in 1..pmblood.install.ATTEMPTS + 1 {
+        if left.is_empty() || !problem.is_empty() { break }
+        if attempt > 1 {
+            let wait: u64 = 500 << (attempt - 2)
+            std.tasks.sleep(std.time.millis(wait.to_i64())) catch { std.tasks.Cancelled { .. } => problem = "cancelled" }
+        }
+        let config = ""
+        for n in left { config.push("url = \"${errand.questions[n].url}\"\noutput = \"$folder/$n\"\n") }
+        let done: Set<u64> = Set.new()
+        problem = pmblood.curl.run("$folder/ask.conf", config, more, left.len(), attempt == pmblood.install.ATTEMPTS) { i, status =>
+            let n = left[i]
+            let name: str = errand.names[n].clone()
+            let known = status != "404"
+            if status == pmblood.curl.DONE {
+                let _ = done.insert(n)
+                if dates {
+                    let _ = news.send(.Date { label: name, date: pmblood.registry.read_date("$folder/$n") })
+                } else {
+                    let _ = papers.send(Paper { name, path: "$folder/$n" })
+                }
+            } else if !known {
+                let _ = done.insert(n)
+                let _ = news.send(.Nothing { name, reason: "", date: dates })
+            }
+            if known { errand.questions[n].label.clone() } else { "" }
+        }
+        let next: Vec<u64> = []
+        for n in left { if !done.contains(n) { next.push(n) } }
+        left = move next
+    }
+    for n in left {
+        let reason = if problem.is_empty() { "the registry did not answer about ${errand.questions[n].label}" } else { problem.clone() }
+        let _ = news.send(.Nothing { name: errand.names[n].clone(), reason, date: dates })
+    }
+}
+
+/// Unpacking and reading what the registry says takes longer than choosing, so many do it.
+priv fn read_papers(papers: std.sync.Channel<Paper>, news: std.sync.Channel<News>) needs { std.sys.Fs } {
+    loop {
+        let paper = papers.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = news.send(.Book { name: paper.name.clone(), book: pmblood.registry.read_book(paper.path, paper.name) })
+    }
+}

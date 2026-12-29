@@ -59,7 +59,7 @@ pub fn plan(lock: pmblood.lock.Lock, platform: pmblood.lock.Platform, prod: bool
         for i in 0..lock.packages.len() {
             if !fits[i] { continue }
             for edge in lock.packages[i].uses {
-                if edge.kind == .Needs && !fits[edge.to] {
+                if (edge.kind == .Needs || edge.kind == .Peer) && edge.to is .Some(to) && !fits[to] {
                     fits[i] = false
                     changed = true
                     break
@@ -83,7 +83,7 @@ pub fn plan(lock: pmblood.lock.Lock, platform: pmblood.lock.Platform, prod: bool
     }
     for m in 0..out.mounts.len() {
         for edge in lock.packages[out.mounts[m].package].uses {
-            if used[edge.to] { out.mounts[m].links.push(Link { name: edge.name.clone(), to: place[edge.to] }) }
+            if edge.to is .Some(to) && used[to] { out.mounts[m].links.push(Link { name: edge.name.clone(), to: place[to] }) }
         }
     }
     for project in lock.projects {
@@ -121,7 +121,7 @@ priv fn reach(lock: pmblood.lock.Lock, prod: bool, fits: Option<Vec<bool>>) -> V
     }
     let next: u64 = 0
     while next < queue.len() {
-        for edge in lock.packages[queue[next]].uses { if edge.kind != .IfPresent { visit(edge.to, fits, mut out, mut queue) } }
+        for edge in lock.packages[queue[next]].uses { if edge.kind != .IfPresent && edge.to is .Some(to) { visit(to, fits, mut out, mut queue) } }
         next += 1
     }
     out

@@ -81,12 +81,12 @@ priv fn collect(manifest: std.json.Value, rules: std.json.Value, mut out: Map<st
 }
 
 /// `react` in `react@^17`.
-priv fn name_of(key: str) -> str {
+pub fn name_of(key: str) -> str {
     let at: Option<u64> = if key.is_empty() { .None } else { try key[1..key.len()].find("@") }
     if at is .Some(n) { key[0..n + 1].clone() } else { key.clone() }
 }
 
-priv fn direct(manifest: std.json.Value, name: str) -> str {
+pub fn direct(manifest: std.json.Value, name: str) -> str {
     for want in pmblood.npm.wants(manifest) { if want.name == name { return want.range.clone() } }
     ""
 }

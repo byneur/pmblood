@@ -1,0 +1,116 @@
+/// Finds where things are in a JSON text without reading what is inside, to look at one part of a
+/// very long one, or to change one and leave the rest as its author wrote it.
+namespace pmblood.scan
+
+/// After the string that starts at `at`, or the end of `text` if it does not end.
+priv fn after_string(text: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        let b = text[i]
+        if b == '"' { return i + 1 }
+        i += if b == '\\' { 2 } else { 1 }
+    }
+    text.len()
+}
+
+/// After the value that starts at `at`, without looking at what is inside.
+priv fn after_value(text: [u8], at: u64) -> u64 {
+    let i = at
+    let depth: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b == '"' {
+            i = after_string(text, i)
+            if depth == 0 { return i }
+            continue
+        }
+        if b == '{' || b == '[' {
+            depth += 1
+        } else if b == '}' || b == ']' {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if b == ',' && depth == 0 {
+            return i
+        }
+        i += 1
+    }
+    text.len()
+}
+
+pub fn after_space(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\r' || text[i] == '\t') { i += 1 }
+    i
+}
+
+/// Goes through a text once, into the objects that matter and past everything else.
+@derive(Copy)
+pub struct Walk {
+    pub at: u64 = 0
+    /// Whether the text ended too soon or made no sense.
+    pub broken: bool = false
+    fresh: bool = false
+}
+
+/// Goes into the object that is next. If it is not an object, stays where it is.
+pub fn Walk.enter(mut walk: Walk, text: [u8]) -> bool {
+    walk.at = after_space(text, walk.at)
+    if walk.at >= text.len() || text[walk.at] != '{' { return false }
+    walk.at += 1
+    walk.fresh = true
+    true
+}
+
+/// Where the name of the next field is, without its quotes, or nothing after the last one. Then
+/// comes its value, which must be entered or skipped.
+pub fn Walk.next(mut walk: Walk, text: [u8]) -> Option<(u64, u64)> {
+    if walk.broken { return .None }
+    let i = after_space(text, walk.at)
+    let first = walk.fresh
+    walk.fresh = false
+    if i < text.len() && text[i] == '}' {
+        walk.at = i + 1
+        return .None
+    }
+    walk.broken = true
+    if !first {
+        if i >= text.len() || text[i] != ',' { return .None }
+        i = after_space(text, i + 1)
+    }
+    if i >= text.len() || text[i] != '"' { return .None }
+    let to = after_string(text, i)
+    walk.at = after_space(text, to)
+    if walk.at >= text.len() || text[walk.at] != ':' { return .None }
+    walk.at = after_space(text, walk.at + 1)
+    walk.broken = false
+    .Some((i + 1, to - 1))
+}
+
+/// Goes past a value, and says where it is.
+pub fn Walk.skip(mut walk: Walk, text: [u8]) -> (u64, u64) {
+    let from = walk.at
+    walk.at = after_value(text, from)
+    (from, walk.at)
+}
+
+/// Where a field's name, without its quotes, and its value are.
+@derive(Copy)
+pub struct Field {
+    pub name_from: u64
+    pub name_to: u64
+    pub from: u64
+    pub to: u64
+}
+
+/// The fields of the object that starts at `at`, or nothing if it is not one or does not end.
+pub fn fields(text: [u8], at: u64) -> Option<Vec<Field>> {
+    let out: Vec<Field> = []
+    let walk = Walk { at }
+    if !walk.enter(text) { return .None }
+    while walk.next(text) is .Some((name_from, name_to)) {
+        let (from, to) = walk.skip(text)
+        out.push(Field { name_from, name_to, from, to })
+    }
+    if walk.broken { .None } else { .Some(out) }
+}

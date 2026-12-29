@@ -29,13 +29,13 @@ pub fn text(v: std.json.Value, key: str) -> str {
 
 pub fn text_of(v: std.json.Value) -> str { v.as_str() ?? "" }
 
-priv fn flag(v: std.json.Value, key: str) -> bool {
+pub fn flag(v: std.json.Value, key: str) -> bool {
     let .Some(found) = v.get_view(key) else { return false }
     found.as_bool() ?? false
 }
 
 /// A field that may be one string or a list of them.
-priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(found) = v.get_view(key) else { return out }
     if found.as_str() is .Some(one) {
@@ -50,12 +50,30 @@ priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
 
 priv fn bad(message: str) -> pmblood.lock.Error { pmblood.lock.Error { message: message.clone() } }
 
-/// What a package.json, or its copy in a lockfile, asks for, in order of name and once each.
+/// What a project's package.json asks for, in order of name and once each.
 pub fn wants(manifest: std.json.Value) -> Vec<pmblood.lock.Want> {
+    asked_in(manifest, ["optionalDependencies", "dependencies", "devDependencies", "peerDependencies"])
+}
+
+/// The same for a package that someone else uses: what it was developed with does not matter, and
+/// neither does what comes inside its tarball.
+pub fn package_wants(manifest: std.json.Value) -> Vec<pmblood.lock.Want> {
+    let bundled = texts(manifest, "bundleDependencies")
+    bundled.append_move(texts(manifest, "bundledDependencies"))
+    let all = flag(manifest, "bundleDependencies") || flag(manifest, "bundledDependencies")
+    let out: Vec<pmblood.lock.Want> = []
+    for want in move asked_in(manifest, ["optionalDependencies", "dependencies", "peerDependencies"]) {
+        let inside = bundled.contains(want.name) || all && (want.kind == .Needs || want.kind == .Optional)
+        if !inside { out.push(move want) }
+    }
+    out
+}
+
+priv fn asked_in(manifest: std.json.Value, places: Vec<str>) -> Vec<pmblood.lock.Want> {
     let out: Vec<pmblood.lock.Want> = []
     let seen: Set<str> = Set.new()
     // The first field that has a name decides, as in npm.
-    for field in ["optionalDependencies", "dependencies", "devDependencies", "peerDependencies"] {
+    for field in places {
         let .Some(found) = manifest.get_view(field) else { continue }
         match found {
             .Object { keys, values } => for i in 0..keys.len() {
@@ -64,7 +82,7 @@ pub fn wants(manifest: std.json.Value) -> Vec<pmblood.lock.Want> {
                 let kind: pmblood.lock.Kind = match field {
                     "optionalDependencies" => .Optional,
                     "devDependencies" => .Dev,
-                    "peerDependencies" => if is_optional_peer(manifest, name) { .IfPresent } else { .Needs },
+                    "peerDependencies" => if is_optional_peer(manifest, name) { .IfPresent } else { .Peer },
                     _ => .Needs,
                 }
                 out.push(pmblood.lock.Want { kind, name: move name, range: one_line(text_of(values.get(i))), to: .Nothing })
@@ -124,7 +142,7 @@ pub fn read(source: str) -> pmblood.lock.Lock fails { pmblood.lock.Error } {
             if out.projects.is_empty() || !out.projects[0].path.is_empty() { fail bad("$FILE does not start with the project itself") }
             add_workspaces(mut out, import, paths)
             let packages = move import.packages
-            merge(mut out, move packages)
+            pmblood.merge.into(mut out, move packages)
             out
         },
         _ => fail bad("\"packages\" in $FILE is not an object"),
@@ -211,14 +229,14 @@ priv fn package_of(path: str, entry: std.json.Value) -> pmblood.lock.Package fai
         sha512: move sha512,
         os: rules_of(entry, "os", path)?,
         cpu: rules_of(entry, "cpu", path)?,
-        libc: libc_rules(rules_of(entry, "libc", path)?, entry, path),
+        libc: if flag(entry, "optional") { libc_rules(rules_of(entry, "libc", path)?, texts(entry, "os"), path) } else { rules_of(entry, "libc", path)? },
         bins: bins_of(entry, path)?,
         has_scripts: flag(entry, "hasInstallScript"),
         uses: [],
     }
 }
 
-priv fn rules_of(entry: std.json.Value, field: str, path: str) -> Vec<str> fails { pmblood.lock.Error } {
+pub fn rules_of(entry: std.json.Value, field: str, path: str) -> Vec<str> fails { pmblood.lock.Error } {
     let rules = texts(entry, field)
     for rule in rules {
         if !pmblood.lock.is_command(rule) { fail bad("$path has a strange \"$field\"") }
@@ -228,9 +246,9 @@ priv fn rules_of(entry: std.json.Value, field: str, path: str) -> Vec<str> fails
 
 /// npm leaves `libc` out of the lockfile, so read it from the name of an optional Linux package:
 /// `swc-linux-x64-musl` is useless with glibc, and it alone takes 150 MB.
-priv fn libc_rules(move rules: Vec<str>, entry: std.json.Value, path: str) -> Vec<str> {
-    if rules.is_empty() && flag(entry, "optional") && texts(entry, "os").contains("linux") {
-        for part in path.split("-") {
+pub fn libc_rules(move rules: Vec<str>, os: Vec<str>, name: str) -> Vec<str> {
+    if rules.is_empty() && os.contains("linux") {
+        for part in name.split("-") {
             if part.starts_with("musl") || part == "linuxmusl" { rules.push("musl") }
             if part.starts_with("gnu") { rules.push("glibc") }
         }
@@ -278,28 +296,28 @@ priv fn add_uses(mut import: Import, path: str, entry: std.json.Value) fails { p
     for want in wants(entry) {
         // npm keeps a package's own devDependencies out of the lockfile.
         if want.kind == .Dev { continue }
-        match resolve(import, path, want.name) {
-            .Some(.Package(to)) => {
-                let known = false
-                for edge in import.packages[n].uses { if edge.name == want.name { known = true } }
-                if !known { import.packages[n].uses.push(pmblood.lock.Edge { kind: want.kind, name: want.name.clone(), to }) }
-            },
-            .Some(.Bundled(_)) => (),
+        let needed = want.kind == .Needs || want.kind == .Peer
+        let to: Option<u64> = match resolve(import, path, want.name) {
+            .Some(.Package(to)) => .Some(to),
+            .Some(.Bundled(_)) => continue,
             .Some(.Link(_)) | .Some(.Project) => {
-                if want.kind == .Needs { fail bad("$path uses ${want.name}, which is one of your workspaces; pmblood does not support that yet") }
+                if needed { fail bad("$path uses ${want.name}, which is one of your workspaces; pmblood does not support that yet") }
+                .None
             },
-            // npm can leave out a peer, or part of an optional package for another platform.
-            .None => if want.kind == .Needs && !flag(entry, "optional") && !is_peer(entry, want.name) {
-                fail bad("$FILE has no ${pmblood.lock.printable(want.name)}, which $path needs; run: npm install --package-lock-only")
+            .None => {
+                if want.kind == .Needs {
+                    // npm can leave out part of an optional package for another platform.
+                    if flag(entry, "optional") { continue }
+                    fail bad("$FILE has no ${pmblood.lock.printable(want.name)}, which $path needs; run: npm install --package-lock-only")
+                }
+                .None
             },
         }
+        let known = false
+        for edge in import.packages[n].uses { if edge.name == want.name { known = true } }
+        if !known { import.packages[n].uses.push(pmblood.lock.Edge { kind: want.kind, name: want.name.clone(), range: want.range.clone(), to }) }
     }
     import.packages[n].uses.sort_by { a, b => a.name.cmp(b.name) }
-}
-
-pub fn is_peer(entry: std.json.Value, name: str) -> bool {
-    let .Some(peers) = entry.get_view("peerDependencies") else { return false }
-    peers.get_view(name) is .Some(_)
 }
 
 /// Whether the main package.json counts the folder `path` as one of its workspaces.
@@ -345,7 +363,7 @@ priv fn matches(glob: Vec<str>, path: Vec<str>) -> bool {
 }
 
 /// The same with `*` for any letters, inside one name. A `*` finds no hidden folders.
-priv fn matches_name(glob: str, name: str) -> bool {
+pub fn matches_name(glob: str, name: str) -> bool {
     if name.starts_with(".") && !glob.starts_with(".") { return false }
     let fits: Vec<bool> = [true]
     for _ in 0..name.len() { fits.push(false) }
@@ -365,7 +383,7 @@ priv fn find_wants(import: Import, path: str, entry: std.json.Value) -> Vec<pmbl
         match resolve(import, path, want.name) {
             .Some(.Package(n)) => want.to = .Package(n),
             .Some(.Link(folder)) => want.to = .Folder(folder),
-            _ => if (want.kind == .Needs || want.kind == .Dev) && !is_peer(entry, want.name) {
+            _ => if want.kind == .Needs || want.kind == .Dev {
                 fail bad("$FILE has no ${want.name}, which package.json asks for; run: npm install --package-lock-only")
             },
         }
@@ -383,62 +401,5 @@ priv fn add_workspaces(mut out: pmblood.lock.Lock, import: Import, paths: Vec<st
         let known = false
         for want in out.projects[0].wants { if want.name == name { known = true } }
         if !known { out.projects[0].wants.push(pmblood.lock.Want { kind: .Workspace, name: move name, range: "", to: .Folder(folder) }) }
-    }
-}
-
-/// npm can have one version in several folders. Keeps one of those that use the same versions of
-/// everything, all the way down, and puts the packages in order of name.
-priv fn merge(mut out: pmblood.lock.Lock, move packages: Vec<pmblood.lock.Package>) {
-    // Packages start in one group for each version. Then a group splits while its members use
-    // packages of different groups.
-    let group: Vec<u64> = []
-    let groups: u64 = 0
-    loop {
-        let seen: Map<str, u64> = Map.new()
-        let next: Vec<u64> = []
-        for i in 0..packages.len() {
-            let key = "${packages[i].name}@${packages[i].version} ${packages[i].sha512}"
-            if !group.is_empty() {
-                key = "${group[i]}"
-                for edge in packages[i].uses { key.push(" ${edge.name}:${group[edge.to]}:${edge.kind == .IfPresent}:${edge.kind == .Optional}") }
-            }
-            let mine = seen.lookup(key) ?? seen.len()
-            seen.insert(move key, mine)
-            next.push(mine)
-        }
-        let stable = seen.len() == groups
-        groups = seen.len()
-        group = move next
-        if stable { break }
-    }
-    // The first member of each group stays.
-    let first: Vec<u64> = []
-    for i in 0..packages.len() { if group[i] == first.len() { first.push(i) } }
-    let order: Vec<u64> = []
-    for g in 0..first.len() { order.push(g) }
-    order.sort_by { a, b =>
-        let by_name = packages[first[a]].name.cmp(packages[first[b]].name)
-        if by_name != .Equal { return by_name }
-        let by_version = packages[first[a]].version.cmp(packages[first[b]].version)
-        if by_version != .Equal { by_version } else { a.cmp(b) }
-    }
-    let place: Vec<u64> = []
-    for _ in 0..order.len() { place.push(0) }
-    for i in 0..order.len() { place[order[i]] = i }
-    for g in order {
-        let p = pmblood.lock.Package { uses: [], ..packages[first[g]].clone() }
-        for edge in packages[first[g]].uses {
-            p.uses.push(pmblood.lock.Edge { kind: edge.kind, name: edge.name.clone(), to: place[group[edge.to]] })
-        }
-        if out.packages.len() > 0 {
-            let before = out.packages.len() - 1
-            if out.packages[before].name == p.name && out.packages[before].version == p.version { p.copy = out.packages[before].copy + 1 }
-        }
-        out.packages.push(move p)
-    }
-    for i in 0..out.projects.len() {
-        for j in 0..out.projects[i].wants.len() {
-            if out.projects[i].wants[j].to is .Package(n) { out.projects[i].wants[j].to = .Package(place[group[n]]) }
-        }
     }
 }

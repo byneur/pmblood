@@ -3,12 +3,15 @@
 ///
 ///     package react-dom 18.3.1
 ///       sha512 5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw==
-///       needs loose-envify 1.4.0
-///       needs react 18.3.1
+///       needs loose-envify 1.4.0 ^1.1.0
+///       peer react 18.3.1 ^18.3.1
+///
+/// After each version is the range that asked for it, so pmblood can change one thing and leave the
+/// rest as it was without asking the registry again.
 namespace pmblood.lock
 
 pub const FILE: str = "pmblood.lock"
-const HEADER: str = "pmblood.lock 1"
+const HEADER: str = "pmblood.lock 2"
 
 /// The only server packages come from unless the user allows another one.
 pub const NPM: str = "registry.npmjs.org"
@@ -35,7 +38,9 @@ pub enum Kind {
     Dev
     /// Left out on a platform it does not support.
     Optional
-    /// Used if something else brings it, and otherwise not installed: npm's optional peers.
+    /// Needed too, but whoever uses the package decides which version it gets: a plugin and its host.
+    Peer
+    /// A peer that is used if something else brings it, and otherwise not installed.
     IfPresent
     /// Another folder of the same repository that nothing asks for. Just the main project has these.
     Workspace
@@ -45,8 +50,9 @@ pub enum Kind {
 pub struct Edge {
     pub kind: Kind
     pub name: str
-    /// Its place in `Lock.packages`.
-    pub to: u64
+    pub range: str
+    /// Its place in `Lock.packages`, or nothing if there is no such package and it can be missing.
+    pub to: Option<u64>
 }
 
 /// One version of a package with one choice of versions for what it uses.
@@ -112,6 +118,7 @@ priv fn word(kind: Kind) -> str {
         .Needs => "needs",
         .Dev => "dev",
         .Optional => "optional",
+        .Peer => "peer",
         .IfPresent => "if-present",
         .Workspace => "workspace",
     }
@@ -147,7 +154,11 @@ pub fn write(lock: Lock) -> str {
         if !p.libc.is_empty() { out.push("  libc ${std.text.join(p.libc, " ")}\n") }
         for bin in p.bins { out.push("  bin ${bin.name} ${bin.target}\n") }
         if p.has_scripts { out.push("  scripts\n") }
-        for edge in p.uses { out.push("  ${word(edge.kind)} ${edge.name} ${reference(edge.name, lock.packages[edge.to])}\n") }
+        for edge in p.uses {
+            let to = if edge.to is .Some(n) { reference(edge.name, lock.packages[n]) } else { "-" }
+            out.push("  ${word(edge.kind)} ${edge.name} $to ${edge.range}".trim_end())
+            out.push("\n")
+        }
     }
     out
 }
@@ -164,6 +175,7 @@ pub fn read(source: str) -> Lock fails { Error } {
     for line in source.split("\n") {
         number += 1
         if number == 1 {
+            if line == "pmblood.lock 1" { fail Error { message: "an older pmblood made this $FILE; delete it and run: pmblood install" } }
             if line != HEADER { fail Error { message: "this pmblood cannot read $FILE; it needs one that starts with: $HEADER" } }
             continue
         }
@@ -234,11 +246,12 @@ priv fn add_fact(mut p: Package, words: Vec<str>, mut edges: Vec<str>) -> bool {
             p.bins.push(Bin { name: rest[0].clone(), target })
         },
         "scripts" => p.has_scripts = true,
-        "needs" | "optional" | "if-present" => {
-            if rest.len() != 2 || !is_name(rest[0]) { return false }
-            let kind: Kind = match words[0] { "needs" => .Needs, "optional" => .Optional, _ => .IfPresent }
+        "needs" | "optional" | "peer" | "if-present" => {
+            if rest.len() < 2 || !is_name(rest[0]) { return false }
+            let kind: Kind = match words[0] { "needs" => .Needs, "optional" => .Optional, "peer" => .Peer, _ => .IfPresent }
+            if rest[1] == "-" && kind == .Needs { return false }
             edges.push(rest[1].clone())
-            p.uses.push(Edge { kind, name: rest[0].clone(), to: 0 })
+            p.uses.push(Edge { kind, name: rest[0].clone(), range: range_in(words), to: .None })
         },
         _ => return false,
     }
@@ -250,17 +263,19 @@ priv fn add_want(mut project: Project, words: Vec<str>, mut wants: Vec<str>) -> 
         "needs" => .Needs,
         "dev" => .Dev,
         "optional" => .Optional,
+        "peer" => .Peer,
         "if-present" => .IfPresent,
         "workspace" => .Workspace,
         _ => return false,
     }
     if words.len() < 3 || !is_name(words[1]) { return false }
     wants.push(words[2].clone())
-    let range: Vec<str> = []
-    for i in 3..words.len() { range.push(words[i].clone()) }
-    project.wants.push(Want { kind, name: words[1].clone(), range: std.text.join(range, " "), to: .Nothing })
+    project.wants.push(Want { kind, name: words[1].clone(), range: range_in(words), to: .Nothing })
     true
 }
+
+/// What follows the kind, the name and the version. A range can have spaces.
+priv fn range_in(words: Vec<str>) -> str { if words.len() > 3 { std.text.join(words[3..words.len()].to_vec(), " ") } else { "" } }
 
 /// Turns what each line says into places in `packages`.
 priv fn connect(mut out: Lock, edges: Vec<str>, wants: Vec<str>, places: Map<str, u64>) fails { Error } {
@@ -270,12 +285,14 @@ priv fn connect(mut out: Lock, edges: Vec<str>, wants: Vec<str>, places: Map<str
         let used: Set<str> = Set.new()
         for j in 0..out.packages[i].uses.len() {
             let name: str = out.packages[i].uses[j].name.clone()
-            let .Some(to) = place_of(name, edges[next], places) else {
-                fail Error { message: "$FILE has no package $name ${printable(edges[next])}, which ${out.packages[i].name} uses" }
-            }
-            if !used.insert(name.clone()) { fail Error { message: "$FILE says twice which $name ${out.packages[i].name} uses" } }
-            out.packages[i].uses[j].to = to
+            let said: str = edges[next].clone()
             next += 1
+            if !used.insert(name.clone()) { fail Error { message: "$FILE says twice which $name ${out.packages[i].name} uses" } }
+            if said == "-" { continue }
+            let .Some(to) = place_of(name, said, places) else {
+                fail Error { message: "$FILE has no package $name ${printable(said)}, which ${out.packages[i].name} uses" }
+            }
+            out.packages[i].uses[j].to = .Some(to)
         }
         // The same choices must always give the same name in the store.
         out.packages[i].uses.sort_by { a, b => a.name.cmp(b.name) }
@@ -309,6 +326,8 @@ priv fn place_of(name: str, said: str, places: Map<str, u64>) -> Option<u64> {
 /// answers are among those that package.json accepts. Without this, someone could change what a
 /// project gets with an edit to the lockfile alone, which few people read.
 pub fn check_in_sync(lock: Lock, manifests: Vec<std.json.Value>) fails { Error } {
+    // They also say what the workspaces get. The main package.json cannot override itself.
+    let rules = pmblood.overrides.read(manifests[0]) catch { pmblood.Error { message } => fail Error { message } }
     for i in 0..lock.projects.len() {
         let project = lock.projects[i]
         let place = place_name(project)
@@ -323,7 +342,9 @@ pub fn check_in_sync(lock: Lock, manifests: Vec<std.json.Value>) fails { Error }
             if want.kind != .Workspace && !asked.contains(describe(want)) {
                 fail Error { message: "$FILE has ${describe(want)}, but $place does not ask for it; run: pmblood lock" }
             }
-            if !is_answer(lock, manifests, i, want) {
+            let over = want.clone()
+            if i > 0 { over.range = rules.find(0, want.name, want.range).1 }
+            if !is_answer(lock, manifests, want) && (over.range == want.range || !is_answer(lock, manifests, over)) {
                 fail Error { message: "$FILE gives ${told(lock, want)} for ${describe(want)}, which $place does not accept; run: pmblood lock" }
             }
         }
@@ -332,12 +353,14 @@ pub fn check_in_sync(lock: Lock, manifests: Vec<std.json.Value>) fails { Error }
 
 priv fn place_name(project: Project) -> str { if project.path.is_empty() { "package.json" } else { "${project.path}/package.json" } }
 
-/// Whether a want of project `i` leads to something that its package.json accepts.
-priv fn is_answer(lock: Lock, manifests: Vec<std.json.Value>, i: u64, want: Want) -> bool {
+/// Whether a want of a project leads to something that it accepts.
+priv fn is_answer(lock: Lock, manifests: Vec<std.json.Value>, want: Want) -> bool {
     match want.to {
         .Package(n) => {
             let p = lock.packages[n]
-            pmblood.spec.leads_to(want.range, pmblood.spec.Use { asked: want.name.clone(), name: p.name.clone(), version: p.version.clone() })
+            // A project can develop with a version that is not among those its peers accept.
+            let range = if want.kind == .Peer && pmblood.spec.read(want.name, want.range) is .Registry { name, .. } && name == p.name { "npm:$name" } else { want.range.clone() }
+            pmblood.spec.leads_to(range, pmblood.spec.Use { asked: want.name.clone(), name: p.name.clone(), version: p.version.clone() })
         },
         .Folder(path) => {
             let .Some(there) = lock.projects.find_index { p => p.path == path } else { return false }
@@ -349,8 +372,7 @@ priv fn is_answer(lock: Lock, manifests: Vec<std.json.Value>, i: u64, want: Want
             }
             fits && pmblood.npm.text(manifests[there], "name") == want.name && pmblood.npm.has_workspace(manifests[0], path)
         },
-        // npm leaves out peers that it could not find.
-        .Nothing => want.kind == .Optional || want.kind == .IfPresent || pmblood.npm.is_peer(manifests[i], want.name),
+        .Nothing => want.kind == .Optional || want.kind == .Peer || want.kind == .IfPresent,
     }
 }
 

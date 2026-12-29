@@ -174,7 +174,7 @@ pub fn find_lock(dir: str, import: bool) -> (str, bool) needs { std.sys.Fs } fai
         return (source, false)
     }
     let theirs = "$dir/${pmblood.npm.FILE}"
-    if !std.sys.Fs.exists(theirs)? { fail pmblood.Error { message: "$dir has no ${pmblood.lock.FILE}; create it with: pmblood lock" } }
+    if !std.sys.Fs.exists(theirs)? { fail pmblood.Error { message: "$dir has no ${pmblood.lock.FILE}; create it with: pmblood install" } }
     let source = std.sys.Fs.read_text(theirs) catch { _ => fail pmblood.Error { message: "cannot read $theirs" } }
     let lock = pmblood.npm.read(source) catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
     (pmblood.lock.write(lock), true)
@@ -339,7 +339,7 @@ priv fn first_error(messages: Vec<str>) fails { pmblood.Error } {
 const FIRST: u64 = 48
 
 /// How many times to ask for a tarball when the connection breaks.
-const ATTEMPTS: u64 = 4
+pub const ATTEMPTS: u64 = 4
 
 /// Downloads, unpacks and installs, all at the same time. Then asks again for what did not arrive.
 priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>, attempt: u64)

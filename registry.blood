@@ -1,0 +1,272 @@
+/// Asks npm's registry which versions a package has, and what each one needs.
+namespace pmblood.registry
+
+/// A version of a package. `from` and `to` are where its manifest is in `Book.source`.
+pub struct Release {
+    pub text: str
+    pub version: pmblood.semver.Version
+    from: u64
+    to: u64
+}
+
+/// Everything the registry has about one package. Some have thousands of versions and only one or
+/// two matter, so their manifests stay as text until someone asks.
+pub struct Book {
+    pub name: str
+    source: str
+    pub releases: Vec<Release>
+    pub tags: Map<str, str>
+    /// When anything about it last changed, as `stamp` writes it. No version is newer than that.
+    pub changed: str
+}
+
+/// The largest answer to read: `next`, with thousands of versions, takes 26 MB.
+const MAX_ANSWER: u64 = 536_870_912
+
+/// A date as digits, `20261229185515`, from `2026-12-29T18:55:15.301Z`, so that dates compare as text.
+pub fn stamp(date: str) -> str {
+    let out = ""
+    for i in 0..date.len() {
+        if out.len() == 14 { break }
+        if date.byte(i) >= '0' && date.byte(i) <= '9' { out.push(date[i..i + 1]) }
+    }
+    if out.len() == 14 { out } else { "" }
+}
+
+/// The same from the date in an HTTP header, `Tue, 29 Dec 2026 18:55:15 GMT`.
+pub fn stamp_of_header(date: str) -> str {
+    let words = date.trim().split(" ")
+    if words.len() < 5 { return "" }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let .Some(month) = months.find_index { m => m == words[2] } else { return "" }
+    let two = if month < 9 { "0${month + 1}" } else { "${month + 1}" }
+    let day = if words[1].len() == 1 { "0${words[1]}" } else { words[1].clone() }
+    stamp("${words[3]}$two$day${words[4]}")
+}
+
+/// Reads the registry's answer about `name`. Versions that pmblood would not take are left out.
+pub fn read(name: str, text: str) -> Option<Book> {
+    let out = Book { name: name.clone(), source: "", releases: [], tags: Map.new(), changed: "" }
+    let bytes: [u8] = text
+    let known = false
+    let walk = pmblood.scan.Walk {}
+    if !walk.enter(bytes) { return .None }
+    while walk.next(bytes) is .Some((from, to)) {
+        match text[from..to] {
+            "versions" => {
+                if !walk.enter(bytes) { return .None }
+                while walk.next(bytes) is .Some((from, to)) {
+                    let label: str = text[from..to].clone()
+                    let start = out.source.len()
+                    if !keep(mut out.source, mut walk, text, bytes) { return .None }
+                    if !pmblood.lock.is_version(label) { continue }
+                    let .Some(version) = pmblood.semver.parse(label) else { continue }
+                    out.releases.push(Release { text: label, version, from: start, to: out.source.len() })
+                }
+            },
+            "dist-tags" => {
+                if !walk.enter(bytes) { return .None }
+                while walk.next(bytes) is .Some((from, to)) {
+                    let (start, end) = walk.skip(bytes)
+                    if end < start + 2 { continue }
+                    out.tags.insert(text[from..to].clone(), text[start + 1..end - 1].clone())
+                }
+            },
+            "name" => {
+                let (from, to) = walk.skip(bytes)
+                known = text[from..to] == "\"$name\""
+            },
+            "modified" => {
+                let (from, to) = walk.skip(bytes)
+                out.changed = stamp(text[from..to])
+            },
+            _ => { let _ = walk.skip(bytes) },
+        }
+    }
+    if walk.broken || !known { return .None }
+    .Some(out)
+}
+
+/// Copies the manifest that is next without what pmblood does not need, which is most of it.
+priv fn keep(mut out: str, mut walk: pmblood.scan.Walk, text: str, bytes: [u8]) -> bool {
+    if !walk.enter(bytes) { return false }
+    let comma = "{"
+    while walk.next(bytes) is .Some((from, to)) {
+        let is_dist = match text[from..to] {
+            "dist" => true,
+            "dependencies" | "optionalDependencies" | "peerDependencies" | "peerDependenciesMeta" | "bundleDependencies" | "bundledDependencies"
+                | "os" | "cpu" | "libc" | "bin" | "hasInstallScript" | "deprecated" => false,
+            _ => {
+                let _ = walk.skip(bytes)
+                continue
+            },
+        }
+        out.push(comma)
+        out.push(text[from - 1..to + 1])
+        out.push(":")
+        comma = ","
+        if !is_dist {
+            let (from, to) = walk.skip(bytes)
+            out.push(text[from..to])
+            continue
+        }
+        if !walk.enter(bytes) { return false }
+        let inner = "{"
+        while walk.next(bytes) is .Some((from, to)) {
+            let wanted = text[from..to] == "tarball" || text[from..to] == "integrity"
+            let (start, end) = walk.skip(bytes)
+            if !wanted { continue }
+            out.push(inner)
+            out.push(text[from - 1..to + 1])
+            out.push(":")
+            out.push(text[start..end])
+            inner = ","
+        }
+        out.push(if inner == "{" { "{}" } else { "}" })
+    }
+    out.push(if comma == "{" { "{}" } else { "}" })
+    !walk.broken
+}
+
+pub fn Book.find(book: Book, version: str) -> Option<u64> { book.releases.find_index { r => r.text == version } }
+
+/// Why its author asks people not to use a version, or "".
+pub fn Book.deprecated(book: Book, n: u64) -> str {
+    let text = book.source[book.releases[n].from..book.releases[n].to]
+    if !text.contains("\"deprecated\"") { return "" }
+    let manifest: std.json.Value = std.json.Value.parse(text) ?? .Null
+    let said = pmblood.npm.text(manifest, "deprecated")
+    if said.is_empty() && pmblood.npm.flag(manifest, "deprecated") { "no reason given" } else { said }
+}
+
+/// The manifest of a version: its package.json, more or less, and `dist`.
+pub fn Book.manifest(book: Book, n: u64) -> std.json.Value {
+    std.json.Value.parse(book.source[book.releases[n].from..book.releases[n].to]) ?? .Null
+}
+
+/// Reads a file that nobody needs any more.
+priv fn take(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.sys.Fs.remove(path)?
+    bytes
+}
+
+/// When a file was made, from the headers that came with it, as `stamp` writes it, or "" if they do
+/// not say. The date of a tarball is never earlier than its publication, though some very old ones
+/// were moved later.
+pub fn read_date(path: str) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = take(path) ?? []
+    let found = ""
+    // After a redirect there are the headers of both answers.
+    for line in (std.text.from_utf8_slice(bytes.view_of()) ?? "").split("\n") {
+        let at = line.find(":") ?? 0
+        let name: str = line[0..at].clone()
+        if std.text.ascii_lower_str(name) == "last-modified" { found = stamp_of_header(line[at + 1..line.len()]) }
+    }
+    found
+}
+
+/// Reads what the registry has about `name`, or nothing if it makes no sense.
+pub fn read_book(path: str, name: str) -> Option<Book> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try take(path)
+    let bytes = move bytes?
+    if bytes.len() > 1 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+        let plain: Option<Vec<u8>> = try std.compress.gzip.decompress(bytes.view_of(), MAX_ANSWER)
+        bytes = move plain?
+    }
+    let text: Option<str> = try std.text.from_utf8(bytes)
+    read(name, text?)
+}
+
+/// Which registry to ask about each package.
+pub struct Servers {
+    /// Where to ask by default, without a `/` at the end.
+    pub url: str
+    /// The registries of some scopes: `@acme` and where to ask.
+    pub scopes: Map<str, str>
+}
+
+/// Where to ask about a package.
+pub fn Servers.page(servers: Servers, name: str) -> str {
+    let scope = name.split("/")[0].clone()
+    let server = servers.scopes.lookup(scope) ?? servers.url
+    "$server/${std.text.join(name.split("/"), "%2f")}"
+}
+
+/// Reads what npm's configuration files say about registries. The first text that says something
+/// decides. Everything else in them, passwords too, is for others.
+pub fn configure(texts: Vec<str>) -> Servers fails { pmblood.Error } {
+    let out = Servers { url: "", scopes: Map.new() }
+    for text in texts {
+        for line in text.split("\n") {
+            let at = line.find("=") ?? 0
+            let key: str = line[0..at].trim().clone()
+            let scope = if key.starts_with("@") && key.ends_with(":registry") { key[0..key.len() - ":registry".len()].clone() } else { "" }
+            if key != "registry" && scope.is_empty() { continue }
+            let url: str = std.text.trim_matches(line[at + 1..line.len()].trim(), "\"'").clone()
+            while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+            if !pmblood.lock.is_safe_url(url) { fail pmblood.Error { message: "the npm configuration has a registry that is not an https address: ${pmblood.lock.printable(url)}" } }
+            if scope.is_empty() {
+                if out.url.is_empty() { out.url = move url }
+            } else if !out.scopes.contains(scope) {
+                out.scopes.insert(move scope, move url)
+            }
+        }
+    }
+    if out.url.is_empty() { out.url = "https://${pmblood.lock.NPM}" }
+    out
+}
+
+/// What a version is, without what it uses, for a lockfile.
+pub fn package(book: Book, n: u64, manifest: std.json.Value) -> pmblood.lock.Package fails { pmblood.lock.Error } {
+    let label = "${book.name} ${book.releases[n].text}"
+    let dist = manifest.get("dist") ?? .Null
+    let .Some(sha512) = pmblood.lock.sha512_hex(pmblood.npm.text(dist, "integrity")) else {
+        fail pmblood.lock.Error { message: "the registry has no sha512 for $label, so pmblood will not install it" }
+    }
+    let url = pmblood.npm.text(dist, "tarball")
+    if !pmblood.lock.is_safe_url(url) { fail pmblood.lock.Error { message: "$label is not at an https address" } }
+    pmblood.lock.Package {
+        name: book.name.clone(),
+        version: book.releases[n].text.clone(),
+        url,
+        sha512,
+        os: pmblood.npm.rules_of(manifest, "os", label)?,
+        cpu: pmblood.npm.rules_of(manifest, "cpu", label)?,
+        libc: pmblood.npm.rules_of(manifest, "libc", label)?,
+        bins: bins(book.name, manifest),
+        has_scripts: pmblood.npm.flag(manifest, "hasInstallScript"),
+        uses: [],
+    }
+}
+
+/// The commands in a package.json, by npm's rules: a path never leaves the package, and what makes
+/// no sense is left out.
+pub fn bins(name: str, manifest: std.json.Value) -> Vec<pmblood.lock.Bin> {
+    let written: Vec<(str, str)> = []
+    if manifest.get_view("bin") is .Some(found) {
+        match found {
+            .Object { keys, values } => for i in 0..keys.len() { written.push((keys.get(i).clone(), pmblood.npm.text_of(values.get(i)))) },
+            _ => written.push((name.clone(), pmblood.npm.text_of(found))),
+        }
+    }
+    let out: Vec<pmblood.lock.Bin> = []
+    for (command, target) in written {
+        let parts = inside(command)
+        if parts.is_empty() { continue }
+        let command: str = parts[parts.len() - 1].clone()
+        let target = std.text.join(inside(target), "/")
+        if pmblood.lock.is_command(command) && pmblood.lock.is_safe_path(target) { out.push(pmblood.lock.Bin { name: command, target }) }
+    }
+    out
+}
+
+/// The parts of a path, without leaving the folder where it starts.
+priv fn inside(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.replace("\\", "/").split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part != ".." { out.push(part.clone()) } else if !out.is_empty() { out.truncate(out.len() - 1) }
+    }
+    out
+}

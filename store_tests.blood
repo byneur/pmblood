@@ -73,8 +73,8 @@ test "a damaged tarball or a wrong hash is refused" {
 }
 
 test "only what may work later is asked for again" {
-    assert is_final("22", "404") && is_final("22", "403") && is_final("63", "200")
+    assert pmblood.curl.is_final("22", "404") && pmblood.curl.is_final("22", "403") && pmblood.curl.is_final("63", "200")
     // Busy servers, broken connections and no network at all.
-    for status in ["408", "429", "500", "503"] { assert !is_final("22", status) }
-    for code in ["6", "7", "28", "55", "56"] { assert !is_final(code, "000") }
+    for status in ["408", "429", "500", "503"] { assert !pmblood.curl.is_final("22", status) }
+    for code in ["6", "7", "28", "55", "56"] { assert !pmblood.curl.is_final(code, "000") }
 }

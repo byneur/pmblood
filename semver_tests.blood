@@ -46,3 +46,14 @@ test "versions are in npm's order" {
         assert in_order(order[i - 1], order[i])
     }
 }
+
+priv fn meet(one: str, other: str) -> bool {
+    let (.Some(a), .Some(b)) = (range(one), range(other)) else { return false }
+    assert a.meets(b) == b.meets(a)
+    a.meets(b)
+}
+
+test "ranges that have versions in common" {
+    for pair in [("*", "1"), ("^1", "1.5"), ("^1.2", ">=1.9 <3"), ("1 || 3", "^3.1"), (">1", ">9"), ("<=1.0.0", ">=1.0.0"), ("1.2.3", "~1.2")] { assert meet(pair.0, pair.1) }
+    for pair in [("^1", "^2"), ("<1.0.0", ">=1.0.0"), ("<=1.0.0", ">1.0.0"), ("1 || 3", "2"), ("1.2.3", "1.2.4")] { assert !meet(pair.0, pair.1) }
+}

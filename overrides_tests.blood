@@ -1,0 +1,24 @@
+namespace pmblood.overrides
+
+priv fn rules(text: str) -> Rules {
+    let manifest: std.json.Value = std.json.Value.parse("{\"dependencies\":{\"r\":\"^18\"},\"overrides\":$text}") ?? .Null
+    read(manifest) ?? Rules { rules: [] }
+}
+
+test "the nearest override wins" {
+    let all = rules("{\"x\":\"1\",\"a\":{\"x\":\"2\",\"b\":{\"x\":\"3\"}}}")
+    assert all.find(0, "x", "*").1 == "1"
+    let (a, same) = all.find(0, "a", "^5")
+    assert same == "^5" && all.find(a, "x", "*").1 == "2"
+    let (b, _) = all.find(a, "b", "*")
+    assert all.find(b, "x", "*").1 == "3" && all.find(b, "y", "7").1 == "7"
+    assert all.scope(b) == b && all.scope(all.find(0, "x", "*").0) == 0
+}
+
+test "an override only for some ranges" {
+    let all = rules("{\"x@^2\":\"3\",\"y\":\"$$r\"}")
+    assert all.find(0, "x", "^1").1 == "^1"
+    assert all.find(0, "x", ">=1").1 == "3"
+    assert all.find(0, "x", "2.5.0").1 == "3"
+    assert all.find(0, "y", "1").1 == "^18"
+}

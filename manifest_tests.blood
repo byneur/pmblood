@@ -1,0 +1,28 @@
+namespace pmblood.manifest
+
+priv fn line(name: str, range: str) -> Line { Line { field: "dependencies", name: name.clone(), range: range.clone() } }
+
+test "adding keeps the author's way of writing" {
+    let text = "{\n\t\"name\": \"x\",\n\t\"dependencies\": {\n\t\t\"a\":  \"1\",\n\t\t\"c\": \"1\"\n\t}\n}"
+    assert set(text, line("b", "^2")) == "{\n\t\"name\": \"x\",\n\t\"dependencies\": {\n\t\t\"a\":  \"1\",\n\t\t\"b\": \"^2\",\n\t\t\"c\": \"1\"\n\t}\n}"
+    assert set(text, line("d", "^2")) == "{\n\t\"name\": \"x\",\n\t\"dependencies\": {\n\t\t\"a\":  \"1\",\n\t\t\"c\": \"1\",\n\t\t\"d\": \"^2\"\n\t}\n}"
+    assert set(text, line("a", "^2")) == "{\n\t\"name\": \"x\",\n\t\"dependencies\": {\n\t\t\"a\":  \"^2\",\n\t\t\"c\": \"1\"\n\t}\n}"
+}
+
+test "adding the first one makes the field" {
+    assert set("{\n  \"name\": \"x\"\n}\n", line("a", "1")) == "{\n  \"name\": \"x\",\n  \"dependencies\": {\n    \"a\": \"1\"\n  }\n}\n"
+    assert set("{\"name\":\"x\"}", line("a", "1")) == "{\"name\":\"x\",\"dependencies\": {\"a\": \"1\"}}"
+    assert set("{\"name\":\"x\",\"dependencies\":{}}", line("a", "1")) == "{\"name\":\"x\",\"dependencies\":{\"a\": \"1\"}}"
+    for text in ["{}", "{ }\n", " {\n}"] {
+        let made: std.json.Value = std.json.Value.parse(set(text, line("a", "1"))) ?? .Null
+        assert pmblood.spec.direct(made, "a") == "1"
+    }
+}
+
+test "removing leaves no trace" {
+    let text = "{\n  \"dependencies\": {\n    \"a\": \"1\",\n    \"b\": \"1\"\n  },\n  \"devDependencies\": {\n    \"a\": \"2\"\n  }\n}\n"
+    assert unset(text, "a") == "{\n  \"dependencies\": {\n    \"b\": \"1\"\n  }\n}\n"
+    assert unset(text, "b") == "{\n  \"dependencies\": {\n    \"a\": \"1\"\n  },\n  \"devDependencies\": {\n    \"a\": \"2\"\n  }\n}\n"
+    assert unset(text, "c") == text
+    assert field_of(text, "a") == "dependencies" && field_of(text, "c") == ""
+}

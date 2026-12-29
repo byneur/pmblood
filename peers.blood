@@ -1,0 +1,345 @@
+/// The second half of choosing: which copy of its peers each package gets. The same version of a
+/// plugin is there twice if two packages use it with different hosts.
+namespace pmblood.resolve
+
+/// A package as one of its users sees it: with peers of its own.
+priv struct Copy {
+    node: u64
+    /// What it gets from whoever uses it, by the name's number.
+    given: Vec<(u64, Link)>
+    /// What each want of the node leads to.
+    links: Vec<Link>
+    /// How many packages, each one given to the next, there are before this one.
+    depth: u64 = 0
+}
+
+@derive(Eq, Copy)
+priv enum Link {
+    Nothing
+    /// Its place in `Copies.all`.
+    To(u64)
+}
+
+priv struct Copies {
+    all: Vec<Copy>
+    by_key: Map<str, u64>
+    /// The first copy of each version with the same versions of its peers.
+    by_versions: Map<str, u64>
+    /// What each copy calls by each number.
+    known: Map<str, Link>
+    /// Whether some package gets a copy of the right version that has other peers itself.
+    tangled: bool = false
+}
+
+/// No project comes near. Packages made on purpose could multiply for ever.
+const MOST_COPIES: u64 = 200_000
+
+/// How deep to follow the peers of peers of peers to tell two copies apart. In a loop they could go
+/// on for ever, each one different from the one before only at the very end.
+const DEEPEST_PEERS: u64 = 2
+
+/// The node that `node` gives to what it uses under a name.
+priv fn child(node: Node, id: u64) -> Option<u64> {
+    for i in 0..node.ids.len() { if node.ids[i] == id { return node.uses[i] } }
+    .None
+}
+
+/// The names that each node needs from whoever uses it: its own peers and those that what it uses
+/// does not find in it. With each one, whether it is needed or can miss.
+priv fn open_peers(work: Work) -> Vec<Map<u64, bool>> {
+    let out: Vec<Map<u64, bool>> = []
+    let users: Vec<Vec<u64>> = []
+    let queue: Vec<u64> = []
+    for n in 0..work.nodes.len() {
+        out.push(Map.new())
+        users.push([])
+        queue.push(n)
+    }
+    for n in 0..work.nodes.len() {
+        let node = work.nodes[n]
+        for i in 0..node.wants.len() {
+            if node.uses[i] is .Some(to) { users[to].push(n) }
+            // What a project does not have, nobody gives to it.
+            if n >= work.projects && (node.wants[i].kind == .Peer || node.wants[i].kind == .IfPresent) { out[n].insert(node.ids[i], node.wants[i].kind == .Peer) }
+        }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        let n = queue[next]
+        next += 1
+        let open = out[n].entries()
+        for user in users[n].clone() {
+            let changed = false
+            for (id, needed) in open {
+                if child(work.nodes[user], id) is .Some(_) { continue }
+                let before = out[user].lookup(id)
+                if before == .Some(true) || before == .Some(needed) { continue }
+                out[user].insert(id, needed)
+                changed = true
+            }
+            if changed { queue.push(user) }
+        }
+    }
+    out
+}
+
+/// The names by their letters and not as they came, so the same answers always give the same lockfile.
+priv fn in_order(work: Work, peers: Map<u64, bool>) -> Vec<u64> {
+    let out = peers.keys()
+    let names = work.names.keys_view()
+    out.sort_by { a, b => names[a].cmp(names[b]) }
+    out
+}
+
+/// Peers that no package and no project has. The project gets them, in a version that all who need
+/// them accept if there is one.
+priv fn lost_peers(mut work: Work) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    let open = open_peers(work)
+    for project in 0..work.projects {
+        for id in in_order(work, open[project]) {
+            // The main project's packages are within reach of its workspaces.
+            if open[project].lookup(id) != .Some(true) || work.nodes[project].ids.contains(id) || work.nodes[0].ids.contains(id) { continue }
+            let name: str = work.names.keys_view()[id].clone()
+            if !pmblood.lock.is_name(name) { continue }
+            let first: Vec<u64> = []
+            if before(work, project, name) is .Some(n) { first.push(n) }
+            let ranges: Vec<str> = []
+            let real: str = name.clone()
+            for (node, want) in askers(work, project, id) {
+                let (_, range) = work.rules.find(work.nodes[node].rule, name, work.nodes[node].wants[want].range)
+                let .Registry { name: asked, range } = pmblood.spec.read(name, range) else { continue }
+                if ranges.is_empty() { real = asked.clone() }
+                if asked != real || ranges.contains(range) { continue }
+                ranges.push(range)
+                let p = work.known[work.nodes[node].known].package
+                for n in earlier(work, "${p.name}@${p.version}>$name", work.nodes[node].wants[want].range) { if !first.contains(n) { first.push(n) } }
+            }
+            let place = work.nodes[project].wants.len()
+            work.nodes[project].wants.push(pmblood.lock.Want { kind: .Peer, name: name.clone(), range: std.text.join(ranges, " and "), to: .Nothing })
+            work.nodes[project].ids.push(id)
+            work.nodes[project].uses.push(.None)
+            if ranges.is_empty() { continue }
+            let (rule, _) = work.rules.find(0, name, ranges[0])
+            out.push(Ask { node: project, want: place, name: real, ranges, rule, first, can_miss: true })
+        }
+    }
+    out
+}
+
+/// The version of a peer that nobody has that the project got the last time.
+priv fn before(work: Work, project: u64, name: str) -> Option<u64> {
+    let lock = work.request.before
+    let place = lock.projects.find_index { p => p.path == work.request.members[project].path }?
+    let queue: Vec<u64> = []
+    let own: Set<str> = Set.new()
+    for want in lock.projects[place].wants {
+        let _ = own.insert(want.name.clone())
+        if want.to is .Package(n) { queue.push(n) }
+    }
+    let seen: Set<u64> = Set.new()
+    let next: u64 = 0
+    while next < queue.len() {
+        let n = queue[next]
+        next += 1
+        if !seen.insert(n) { continue }
+        let p = lock.packages[n]
+        let gives = false
+        for edge in p.uses {
+            let .Some(to) = edge.to else { continue }
+            if edge.name != name { continue }
+            if edge.kind == .Peer { return work.by_label.lookup("${lock.packages[to].name}@${lock.packages[to].version}") }
+            gives = gives || edge.kind == .Needs || edge.kind == .Optional
+        }
+        if gives { continue }
+        // The other peers that the project does not ask for were also added to it.
+        for edge in p.uses { if edge.to is .Some(to) && (edge.kind != .Peer && edge.kind != .IfPresent || !own.contains(edge.name)) { queue.push(to) } }
+    }
+    .None
+}
+
+/// Who needs this peer from the project: the packages that have it as a peer and that the project
+/// reaches without going through one that gives it.
+priv fn askers(work: Work, project: u64, id: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let seen: Set<u64> = Set.new()
+    let queue: Vec<u64> = [project]
+    let next: u64 = 0
+    while next < queue.len() {
+        let node = work.nodes[queue[next]]
+        next += 1
+        for use in node.uses {
+            let .Some(to) = use else { continue }
+            if !seen.insert(to) { continue }
+            let there = work.nodes[to]
+            for i in 0..there.ids.len() { if there.ids[i] == id && there.wants[i].kind == .Peer { out.push((to, i)) } }
+            if child(there, id) is .None { queue.push(to) }
+        }
+    }
+    out
+}
+
+/// Gives every package its peers and writes down the result as a lockfile.
+priv fn connect(mut work: Work) -> pmblood.lock.Lock fails { pmblood.Error } {
+    let open: Vec<Vec<u64>> = []
+    for peers in open_peers(work) { open.push(in_order(work, peers)) }
+    let copies = Copies { all: [], by_key: Map.new(), by_versions: Map.new(), known: Map.new() }
+    for n in 0..work.projects { copies.all.push(Copy { node: n, given: [], links: [] }) }
+    for n in 1..work.projects {
+        let given: Vec<(u64, Link)> = []
+        for id in open[n] { given.push((id, target(work, open, mut copies, 0, id))) }
+        copies.all[n].given = move given
+    }
+    let next: u64 = 0
+    while next < copies.all.len() {
+        if copies.all.len() > MOST_COPIES { fail pmblood.Error { message: "the peers of these packages need too many copies of each other" } }
+        let node = copies.all[next].node
+        let links: Vec<Link> = []
+        for i in 0..work.nodes[node].ids.len() {
+            let id = work.nodes[node].ids[i]
+            links.push(if work.nodes[node].uses[i] is .Some(_) { target(work, open, mut copies, next, id) } else { given(copies.all[next], id) })
+        }
+        copies.all[next].links = move links
+        next += 1
+    }
+    write_down(mut work, copies)
+}
+
+priv fn given(copy: Copy, id: u64) -> Link {
+    for (known, link) in copy.given { if known == id { return link } }
+    .Nothing
+}
+
+/// What a copy calls by a number, for itself and for what it uses.
+priv fn target(work: Work, open: Vec<Vec<u64>>, mut copies: Copies, from: u64, id: u64) -> Link {
+    let .Some(node) = child(work.nodes[copies.all[from].node], id) else { return given(copies.all[from], id) }
+    let place = "$from $id"
+    if copies.known.lookup(place) is .Some(link) { return link }
+    // Packages that are peers of each other, directly or not, are the same as others if the whole
+    // group is. So the group names each one.
+    let group: Vec<u64> = [id]
+    let next: u64 = 0
+    let depth: u64 = 0
+    let parts: Vec<str> = []
+    while next < group.len() {
+        let one = group[next]
+        next += 1
+        if child(work.nodes[copies.all[from].node], one) is .Some(member) {
+            parts.push("$one:$member")
+            for peer in open[member] { if !group.contains(peer) { group.push(peer) } }
+        } else if given(copies.all[from], one) is .To(n) {
+            parts.push("$one=$n")
+            depth = std.num.max(depth, copies.all[n].depth + 1)
+        }
+    }
+    parts.sort_by { a, b => a.cmp(b) }
+    let key = "$id ${std.text.join(parts, " ")}"
+    let n = copies.by_key.lookup(key) ?? copies.all.len()
+    if n < copies.all.len() {
+        copies.known.insert(place, .To(n))
+        return .To(n)
+    }
+    let versions = "$node"
+    for peer in open[node] {
+        let version = child(work.nodes[copies.all[from].node], peer) ?? (if given(copies.all[from], peer) is .To(g) { copies.all[g].node } else { work.nodes.len() })
+        versions.push(" $version")
+    }
+    if depth > DEEPEST_PEERS && copies.by_versions.lookup(versions) is .Some(like) {
+        copies.known.insert(place, .To(like))
+        copies.tangled = true
+        return .To(like)
+    }
+    if !copies.by_versions.contains(versions) { copies.by_versions.insert(move versions, n) }
+    copies.by_key.insert(move key, n)
+    copies.known.insert(place, .To(n))
+    copies.all.push(Copy { node, given: [], links: [], depth })
+    let mine: Vec<(u64, Link)> = []
+    for peer in open[node] { mine.push((peer, target(work, open, mut copies, from, peer))) }
+    copies.all[n].given = move mine
+    .To(n)
+}
+
+priv fn settle(link: Link) -> Option<u64> { if link is .To(n) { .Some(n) } else { .None } }
+
+priv fn write_down(mut work: Work, copies: Copies) -> pmblood.lock.Lock {
+    let out = pmblood.lock.Lock { projects: [], packages: [] }
+    let notes: Set<str> = Set.new()
+    for n in 0..work.projects {
+        let project = pmblood.lock.Project { path: work.request.members[n].path.clone(), wants: [] }
+        for w in 0..work.own[n] {
+            let want = work.nodes[n].wants[w].clone()
+            if settle(copies.all[n].links[w]) is .Some(to) { want.to = .Package(to - work.projects) }
+            if want.kind == .IfPresent { want.to = .Nothing }
+            project.wants.push(move want)
+        }
+        out.projects.push(move project)
+    }
+    add_workspaces(work, mut out)
+    let needed = needed_copies(work, copies)
+    let packages: Vec<pmblood.lock.Package> = []
+    for c in work.projects..copies.all.len() {
+        let node = work.nodes[copies.all[c].node]
+        let package = work.known[node.known].package.clone()
+        for w in 0..node.wants.len() {
+            let want = node.wants[w]
+            let to = settle(copies.all[c].links[w])
+            if needed[c] && want.kind == .Peer {
+                complain(work, package, node.rule, want, if to is .Some(n) { .Some(work.known[work.nodes[copies.all[n].node].known].package.clone()) } else { .None }, mut notes)
+            }
+            let place: Option<u64> = if to is .Some(n) { .Some(n - work.projects) } else { .None }
+            package.uses.push(pmblood.lock.Edge { kind: want.kind, name: want.name.clone(), range: want.range.clone(), to: place })
+        }
+        if !needed[c] { package.libc = pmblood.npm.libc_rules(package.libc.clone(), package.os, package.name) }
+        packages.push(move package)
+    }
+    if copies.tangled { work.notes.push("the peers of these packages go round in circles; all get the right versions, but some share a copy that they should not") }
+    for note in notes.items() { work.notes.push(note.clone()) }
+    pmblood.merge.into(mut out, move packages)
+    out
+}
+
+/// Which copies the projects reach without going through something optional.
+priv fn needed_copies(work: Work, copies: Copies) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let queue: Vec<u64> = []
+    for c in 0..copies.all.len() {
+        out.push(c < work.projects)
+        if c < work.projects { queue.push(c) }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        let copy = copies.all[queue[next]]
+        next += 1
+        let node = work.nodes[copy.node]
+        for w in 0..node.wants.len() {
+            if node.wants[w].kind == .Optional || node.wants[w].kind == .IfPresent { continue }
+            let .Some(to) = settle(copy.links[w]) else { continue }
+            if !out[to] { queue.push(to) }
+            out[to] = true
+        }
+    }
+    out
+}
+
+/// npm links every workspace into the main `node_modules`, asked for or not.
+priv fn add_workspaces(work: Work, mut out: pmblood.lock.Lock) {
+    for n in 1..work.projects {
+        let name = pmblood.npm.text(work.request.members[n].manifest, "name")
+        let known = !pmblood.lock.is_name(name)
+        for want in out.projects[0].wants { if want.name == name { known = true } }
+        if known { continue }
+        out.projects[0].wants.push(pmblood.lock.Want { kind: .Workspace, name, range: "", to: .Folder(work.request.members[n].path.clone()) })
+    }
+}
+
+/// Tells the user if a package gets a peer that it does not accept. It often works anyway.
+priv fn complain(work: Work, package: pmblood.lock.Package, rule: u64, want: pmblood.lock.Want, gets: Option<pmblood.lock.Package>, mut notes: Set<str>) {
+    let (_, range) = work.rules.find(rule, want.name, want.range)
+    let end = if gets is .Some(p) {
+        if pmblood.spec.leads_to(range, pmblood.spec.Use { asked: want.name.clone(), name: p.name.clone(), version: p.version.clone() }) { return }
+        "gets ${p.version}"
+    } else {
+        "nothing has it"
+    }
+    let _ = notes.insert("${package.name} ${package.version} needs ${want.name} $range, but $end")
+}

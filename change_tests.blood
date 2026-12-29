@@ -1,0 +1,21 @@
+namespace pmblood.change
+
+priv fn told(text: str) -> str {
+    match wish(text) {
+        .Some(Wish { name, before, range }) => "$name|$before|$range",
+        .None => "nothing",
+    }
+}
+
+test "what can be written after add" {
+    assert told("react") == "react||"
+    assert told("react@18") == "react||18"
+    assert told("@types/node@latest") == "@types/node||latest"
+    assert told("old@npm:react@17") == "old|npm:react@|17"
+    assert told("old@npm:@me/react") == "old|npm:@me/react@|"
+    assert told("a@>=1 <3") == "a||>=1 <3"
+}
+
+test "what can not" {
+    for text in ["", "@me", "../x", "a@git+https://x/y.git", "a@file:../b", "a@https://x/y.tgz", "a@1\", \"b\": \"1", "a@1\n2"] { assert told(text) == "nothing" }
+}
