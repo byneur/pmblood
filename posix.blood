@@ -10,6 +10,8 @@ pub shareable extern service Posix {
     priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
     priv fn close(fd: i32) -> i32 = "close"
     priv fn setpriority(which: i32, who: u32, nice: i32) -> i32 = "setpriority"
+    // The second one is a pointer, and 0 means now.
+    priv fn futimens(fd: i32, times: u64) -> i32 fails { std.os.Errno } = "futimens"
 }
 
 /// Lets the other threads go first when there are more than processors. On Linux this is for the
@@ -67,5 +69,8 @@ pub fn write_all(fd: i32, bytes: [u8]) needs { Posix } fails { std.os.Errno } {
     let at: u64 = 0
     while at < bytes.len() { at += Posix.write(fd, bytes[at..bytes.len()])?.to_u64() }
 }
+
+/// Makes a file look as if it had been written now.
+pub fn touch(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.futimens(fd, 0)? }
 
 pub fn close(fd: i32) needs { Posix } { let _ = Posix.close(fd) }

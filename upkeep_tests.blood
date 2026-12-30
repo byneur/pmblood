@@ -6,6 +6,7 @@ test "a folder in the store tells its package's name and hash" {
     for (id, name) in [("a@1.0.0", "a"), ("@s+a@1.0.0-beta-1+x", "@s/a")] {
         assert name_in("$id-$digits-$rest") == name
         assert hash_in("$id-$digits-$rest") == digits
+        assert package_in("$id-$digits-$rest") == "$id-$digits-"
     }
     assert name_in("cut-short") == "" && hash_in("cut-short") == ""
 }

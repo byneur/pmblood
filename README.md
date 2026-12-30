@@ -132,6 +132,7 @@ python3 bench/measure.py --rounds 15 warm noop cold choose new
 blood check && blood test && blood lint
 tests/compare-with-npm.sh   # each package finds the same versions and files as with npm
 tests/shared-store.sh       # damages, deletes and moves things, and checks that it recovers
+tests/one-copy.sh           # packages that several projects set up in different ways
 tests/broken-network.sh     # installs with downloads that break off
 node tests/hostile.js       # malicious tarballs, lockfiles and repositories
 node tests/choose.js 100    # chooses versions from a made-up registry and in 100 random projects

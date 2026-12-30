@@ -6,7 +6,7 @@ pub struct Error {
     pub message: str
 }
 
-const VERSION: str = "0.1.1"
+const VERSION: str = "0.1.2"
 const USAGE: str = r#"usage: pmblood COMMAND
 
   install [DIR]           install what pmblood.lock says (or: i)

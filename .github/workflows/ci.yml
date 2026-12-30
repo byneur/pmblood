@@ -47,6 +47,8 @@ jobs:
         run: tests/compare-with-npm.sh
       - name: Damage, delete and move things around the store
         run: tests/shared-store.sh
+      - name: Set up the same package in different ways
+        run: tests/one-copy.sh
       - name: Refuse hostile packages, lockfiles and repositories
         run: node tests/hostile.js
       - name: Choose versions by hand and in random projects

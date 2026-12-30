@@ -1,6 +1,8 @@
-/// The global store. In `v2`, every package version unpacked once, named by the SHA-512 of its
-/// tarball, with an index of its folders and files, so nothing here ever lists a folder. In
-/// `links`, those same files again, as hard links, next to links to the packages they use.
+/// The global store. In `links`, every package next to links to the packages it uses, once for each
+/// set of them. In `v2`, every package version by the SHA-512 of its tarball: an index of its folders
+/// and files, so nothing here ever lists a folder, and an entry, which is a link to the first place in
+/// `links` where it was set up. The other places have hard links to the files of that one. An entry
+/// can also be a folder of its own, if there is no such place or its install scripts changed it.
 namespace pmblood.store
 
 /// A package to set up, with what it uses at hand.
@@ -27,6 +29,8 @@ pub struct Job {
     pub places: Vec<Place>
     /// The size of its index, once it is in the store: how much work it is to install.
     pub size: u64 = 0
+    /// The store has it with files missing, so what is there does not count.
+    pub broken: bool = false
     /// 1 once curl has written the whole tarball.
     pub arrived: std.sync.Atomic<u32>
     /// 1 once a thread has started unpacking it.
@@ -78,7 +82,31 @@ const PIECE: u64 = 16_384
 /// The same number on Linux and macOS.
 const EMLINK: i32 = 31
 
+/// Where an entry's link leads, from `v2/XX`.
+const LINKS: str = "../../links/"
+
 pub fn entry_path(root: str, sha512: str) -> str { "$root/v2/${sha512[0..2]}/$sha512" }
+
+/// Whether an entry is there and, if it is a link, leads to something.
+pub fn has_files(root: str, sha512: str) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(entry_path(root, sha512))
+    stat is .Some(_)
+}
+
+/// The place in `links` that has the files of an entry.
+pub struct Home {
+    pub id: str
+    pub name: str
+}
+
+/// Where an entry leads, or nothing if it is a folder of its own or is not there. The place may be
+/// gone.
+pub fn home_of(root: str, sha512: str) -> Option<Home> needs { std.sys.Fs } {
+    let target: str = std.sys.Fs.read_link(entry_path(root, sha512)) ?? ""
+    let parts = target.split("/node_modules/")
+    if !target.starts_with(LINKS) || parts.len() != 2 { return .None }
+    .Some(Home { id: parts[0][LINKS.len()..parts[0].len()].clone(), name: parts[1].clone() })
+}
 
 pub fn index_path(root: str, sha512: str) -> str { "$root/v2/${sha512[0..2]}/$sha512.index" }
 
@@ -214,39 +242,131 @@ priv fn add(site: Site, n: u64, job: Job, split: bool, ready: std.sync.Channel<u
     finish(site, n, job, index)?
 }
 
-/// Moves an unpacked package into the store with one rename, then its index, so an interrupted
-/// install never leaves half a package behind. Then installs it.
+/// Puts an unpacked package in the store and sets it up. Each step is one rename and leaves something
+/// that works, so neither a kill nor another pmblood adding the same package can do any harm.
 priv fn finish(site: Site, n: u64, job: Job, index: std.bytes.Bytes)
     needs { std.sys.Fs, pmblood.posix.Posix }
     fails { pmblood.Error, std.sys.IoError, std.os.Errno }
 {
     let root = site.root.clone()
-    let tmp = site.tmp.clone()
-    let place = entry_path(root, job.sha512)
-    std.sys.Fs.make_dir_all(std.path.parent(place) ?? root)?
-    std.sys.Fs.rename("$tmp/$n", place) catch {
-        // Another pmblood added the same package first; its copy passed the same check.
-        e => if !std.sys.Fs.exists(place)? { fail e },
+    let entry = entry_path(root, job.sha512)
+    let unpacked = "${site.tmp}/$n"
+    std.sys.Fs.make_dir_all(std.path.parent(entry) ?? root)?
+    // Another pmblood may have added it meanwhile. Its copy passed the same check.
+    let added = !job.broken && index_size(root, job.sha512) is .Some(_) && has_files(root, job.sha512)
+    if added || site.made == site.links {
+        for place in job.places { set_up(site, if added { entry } else { unpacked }, index.view_of(), place)? }
+        if !added {
+            if is_needed(site, job) { put(unpacked, entry, "$unpacked.old")? }
+            write_index(root, job.sha512, "$unpacked.index", index)?
+        }
+        return
     }
-    let fd = pmblood.posix.create(std.os.AT_FDCWD, pmblood.posix.c_path("$tmp/$n.index").view_of(), 0o644)?
-    let written = try pmblood.posix.write_all(fd, index.view_of())
-    pmblood.posix.close(fd)
-    written?
-    std.sys.Fs.rename("$tmp/$n.index", index_path(root, job.sha512))?
-    for place in job.places { set_up(site, job.sha512, index.view_of(), place)? }
+    // The package itself goes to its first place.
+    let first = job.places[0]
+    check_uses(site, unpacked, first)?
+    let made = begin(site, first)?
+    std.sys.Fs.rename(unpacked, made)?
+    write_index(root, job.sha512, "$unpacked.index", index)?
+    for i in 1..job.places.len() { set_up(site, made, index.view_of(), job.places[i])? }
+    link_uses(site, first)?
+    // The entry is last, so it never leads to something that is not there.
+    if publish(site, first)? && is_needed(site, job) { lead(root, job.sha512, Home { id: first.id.clone(), name: first.name.clone() }, unpacked)? }
 }
 
-/// Installs a package the store already has. Returns what went wrong, or "".
-pub fn install_stored(site: Site, job: Job) -> str needs { std.sys.Fs, pmblood.posix.Posix } {
-    try {
-        let index = std.sys.Fs.read(index_path(site.root, job.sha512))?
-        for place in job.places { set_up(site, job.sha512, index.view_of(), place)? }
-        ""
-    } catch {
-        pmblood.Error { message } => explain(job, pmblood.Error { message }),
-        std.sys.IoError { path, kind } => explain(job, pmblood.Error { message: "$path: $kind" }),
-        std.os.Errno { code } => explain(job, pmblood.Error { message: "cannot link its files (error $code)" }),
+/// Whether there is no entry that works yet.
+priv fn is_needed(site: Site, job: Job) -> bool needs { std.sys.Fs } { job.broken || !has_files(site.root, job.sha512) }
+
+/// Makes an entry lead to `home`. `spare` is a path to work in.
+pub fn lead(root: str, sha512: str, home: Home, spare: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = entry_path(root, sha512)
+    let target = "$LINKS${home.id}/node_modules/${home.name}"
+    std.sys.Fs.symlink(target, entry) catch {
+        _ => {
+            std.sys.Fs.symlink(target, "$spare.entry")?
+            put("$spare.entry", entry, "$spare.old")?
+        },
     }
+}
+
+/// Moves `made` to `entry`. What was there without an index, or with files missing, goes `aside`.
+priv fn put(made: str, entry: str, aside: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(made, entry) catch {
+        _ => {
+            std.sys.Fs.rename(entry, aside)?
+            std.sys.Fs.rename(made, entry)?
+        },
+    }
+}
+
+priv fn write_index(root: str, sha512: str, made: str, index: std.bytes.Bytes)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let fd = pmblood.posix.create(std.os.AT_FDCWD, pmblood.posix.c_path(made).view_of(), 0o644)?
+    defer pmblood.posix.close(fd)
+    pmblood.posix.write_all(fd, index.view_of())?
+    std.sys.Fs.rename(made, index_path(root, sha512))?
+    // `pmblood verify` takes a file newer than the index for a changed one, and between those two
+    // steps another pmblood may have put its own files in the store.
+    pmblood.posix.touch(fd)?
+}
+
+/// What came of installing a package that the store has.
+pub enum Stored {
+    Ready
+    /// Some of its files are missing, so it has to be downloaded again.
+    Gone
+    Failed(str)
+}
+
+/// Installs a package the store already has.
+pub fn install_stored(site: Site, job: Job) -> Stored needs { std.sys.Fs, pmblood.posix.Posix } {
+    let entry = entry_path(site.root, job.sha512)
+    try {
+        if !has_files(site.root, job.sha512) { return .Gone }
+        let index = std.sys.Fs.read(index_path(site.root, job.sha512))?
+        for place in job.places { set_up(site, entry, index.view_of(), place)? }
+        .Ready
+    } catch {
+        pmblood.Error { message } => .Failed(explain(job, pmblood.Error { message })),
+        std.sys.IoError { path, kind } => if kind is .NotFound { forget(site, job) } else {
+            .Failed(explain(job, pmblood.Error { message: "$path: $kind" }))
+        },
+        std.os.Errno { code } => if code == std.os.ENOENT { forget(site, job) } else {
+            .Failed(explain(job, pmblood.Error { message: "cannot link its files (error $code)" }))
+        },
+    }
+}
+
+/// Drops what was half made of a package with files missing. Its index stays, because other places
+/// may need it.
+priv fn forget(site: Site, job: Job) -> Stored needs { std.sys.Fs } {
+    for place in job.places {
+        // If it cannot be, setting it up again says why.
+        let gone: Option<()> = try std.sys.Fs.remove_tree("${site.made}/${place.id}")
+        let _ = gone
+    }
+    .Gone
+}
+
+/// Gives an entry a folder of its own, because the place it leads to is going to change. Nobody else
+/// may be using the store.
+pub fn detach(root: str, sha512: str)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let entry = entry_path(root, sha512)
+    let index = std.sys.Fs.read(index_path(root, sha512))?
+    let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
+    let tmp = "$root/tmp-$pid-$seed"
+    std.sys.Fs.make_dir_all("$tmp/new")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    link_files(entry, index.view_of(), "$tmp/new") catch {
+        std.os.Errno { code } => fail pmblood.Error { message: "cannot link the files in $entry (error $code)" },
+        _ => ?
+    }
+    put("$tmp/new", entry, "$tmp/old")?
 }
 
 priv fn explain(job: Job, move e: pmblood.Error) -> str { "${job.label}: ${e.message}" }
@@ -497,37 +617,59 @@ priv fn open_entry(job: Job, h: tar.Header, mut out: Output) needs { pmblood.pos
     }
 }
 
-/// Puts a package next to links to what it uses, if that is what it asks for. What they lead to may
-/// not be there yet, but an install looks for every package it needs, so none ends before they all
-/// are.
-priv fn set_up(site: Site, sha512: str, bytes: [u8], place: Place)
+/// Sets up a package next to links to what it uses, with hard links to the files in `from`.
+priv fn set_up(site: Site, from: str, bytes: [u8], place: Place)
     needs { std.sys.Fs, pmblood.posix.Posix }
     fails { pmblood.Error, std.sys.IoError, std.os.Errno }
 {
-    if !place.uses.is_empty() {
-        let source = std.sys.Fs.read_text("${entry_path(site.root, sha512)}/package.json") ?? ""
-        let manifest: std.json.Value = std.json.Value.parse(source) ?? .Null
-        let stranger = pmblood.spec.stranger(manifest, place.uses, site.overrides)
-        if !stranger.is_empty() {
-            fail pmblood.Error { message: "pmblood.lock gives it $stranger, which its package.json does not ask for; run: pmblood lock" }
-        }
+    check_uses(site, from, place)?
+    let to = begin(site, place)?
+    make_dir(to)?
+    link_files(from, bytes, to)?
+    link_uses(site, place)?
+    let _ = publish(site, place)?
+}
+
+/// Fails if the lockfile gives a package something that the package.json in `dir` does not ask for.
+priv fn check_uses(site: Site, dir: str, place: Place) needs { std.sys.Fs } fails { pmblood.Error } {
+    if place.uses.is_empty() { return }
+    let source = std.sys.Fs.read_text("$dir/package.json") ?? ""
+    let manifest: std.json.Value = std.json.Value.parse(source) ?? .Null
+    let stranger = pmblood.spec.stranger(manifest, place.uses, site.overrides)
+    if !stranger.is_empty() {
+        fail pmblood.Error { message: "pmblood.lock gives it $stranger, which its package.json does not ask for; run: pmblood lock" }
     }
+}
+
+/// Makes the folders of a place, and answers where the package goes.
+priv fn begin(site: Site, place: Place) -> str needs { pmblood.posix.Posix } fails { std.os.Errno } {
     let made = "${site.made}/${place.id}"
     make_dir(made)?
     make_dir("$made/node_modules")?
     make_parent("$made/node_modules", place.name)?
-    make_dir("$made/node_modules/${place.name}")?
-    link_files(site, sha512, bytes, "$made/node_modules/${place.name}")?
+    "$made/node_modules/${place.name}"
+}
+
+priv fn link_uses(site: Site, place: Place)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let modules = "${site.made}/${place.id}/node_modules"
     for (path, target) in place.links {
-        make_parent("$made/node_modules", path)?
-        std.sys.Fs.symlink(target, "$made/node_modules/$path")?
+        make_parent(modules, path)?
+        std.sys.Fs.symlink(target, "$modules/$path")?
     }
-    if site.made == site.links { return }
+}
+
+/// Shows a place to everyone, now that it is complete. Answers false if another pmblood set up the
+/// same package first.
+priv fn publish(site: Site, place: Place) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if site.made == site.links { return true }
     let final = "${site.links}/${place.id}"
-    std.sys.Fs.rename(made, final) catch {
-        // Another pmblood set up the same package first.
-        e => if !std.sys.Fs.exists(final)? { fail e },
+    std.sys.Fs.rename("${site.made}/${place.id}", final) catch {
+        e => if std.sys.Fs.exists(final)? { return false } else { fail e },
     }
+    true
 }
 
 priv fn make_dir(path: str) needs { pmblood.posix.Posix } fails { std.os.Errno } {
@@ -539,13 +681,13 @@ priv fn make_parent(dir: str, path: str) needs { pmblood.posix.Posix } fails { s
     for i in 0..path.len() { if path.byte(i) == '/' { make_dir("$dir/${path[0..i]}")? } }
 }
 
-/// Recreates a package in the folder `to`: makes its folders and hard-links its files, which take
-/// no space.
-priv fn link_files(site: Site, sha512: str, bytes: [u8], to: str)
+/// Recreates the package in `from` in the folder `to`: makes its folders and hard-links its files,
+/// which take no space.
+priv fn link_files(from: str, bytes: [u8], to: str)
     needs { std.sys.Fs, pmblood.posix.Posix }
     fails { std.sys.IoError, std.os.Errno }
 {
-    let from_dir = pmblood.posix.open_dir(pmblood.posix.c_path(entry_path(site.root, sha512)).view_of())?
+    let from_dir = pmblood.posix.open_dir(pmblood.posix.c_path(from).view_of())?
     defer pmblood.posix.close(from_dir)
     let to_dir = pmblood.posix.open_dir(pmblood.posix.c_path(to).view_of())?
     defer pmblood.posix.close(to_dir)
@@ -558,7 +700,7 @@ priv fn link_files(site: Site, sha512: str, bytes: [u8], to: str)
         } else {
             pmblood.posix.link(from_dir, to_dir, name) catch {
                 e => if e.code == std.os.EXDEV || e.code == EMLINK {
-                    copy(site.root, sha512, to, name)?
+                    copy(from, to, name)?
                 } else { fail e },
             }
         }
@@ -568,7 +710,7 @@ priv fn link_files(site: Site, sha512: str, bytes: [u8], to: str)
 
 /// For a store on another disk, or a file with as many links as the disk allows.
 @cold
-priv fn copy(root: str, sha512: str, to: str, path: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn copy(from: str, to: str, path: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = std.text.from_utf8_slice(path[0..path.len() - 1]) ?? ""
-    let _ = std.sys.Fs.copy_file_with("${entry_path(root, sha512)}/$name", "$to/$name", std.sys.CopyOptions {})?
+    let _ = std.sys.Fs.copy_file_with("$from/$name", "$to/$name", std.sys.CopyOptions {})?
 }

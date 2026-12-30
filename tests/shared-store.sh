@@ -43,7 +43,7 @@ mv "$work/b" "$work/moved"; rm -rf "$work/c"
 for p in a moved; do works "$work/$p" "prune deleted something in use"; done
 rm -rf "$work/moved" "$work/a/node_modules"
 # What an install that died leaves behind.
-mkdir "$work/store/tmp-1-1"; ln "$(find "$work/store/v2" -type f ! -name '*.index' | head -1)" "$work/store/tmp-1-1/"
+mkdir "$work/store/tmp-1-1"; ln "$(find "$work/store/links" -type f | head -1)" "$work/store/tmp-1-1/"
 "$pmblood" prune > "$work/prune"; grep -qE "^([0-9]+) of \1 stored" "$work/prune" || { cat "$work/prune"; fail "prune left something"; }
 [ -z "$(ls "$work/store/links")" ] || fail "prune left packages set up"
 echo "ok: prune deletes what no project uses, and only that"

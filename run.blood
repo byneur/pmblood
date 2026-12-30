@@ -93,7 +93,7 @@ pub const BUILT: str = "built"
 /// Runs the install scripts of the packages called `names`, and only those. What they build stays
 /// in the store for every project that uses the same package with the same dependencies.
 pub fn rebuild(dir: str, names: Vec<str>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, pmblood.posix.Posix }
     fails { pmblood.Error, std.sys.IoError }
 {
     let here = std.sys.Fs.resolve(dir)?
@@ -105,10 +105,16 @@ pub fn rebuild(dir: str, names: Vec<str>)
         (move lock, move plan)
     } catch { pmblood.lock.Error { message } => fail pmblood.Error { message } }
     let root = pmblood.install.store_root()?
-    let guard = pmblood.install.hold(root, .Shared)?
-    defer { let _ = try std.sys.Fs.close(move guard) }
     let local = "$here/node_modules/${pmblood.install.LOCAL}"
     let links = if std.sys.Fs.exists(local)? { local } else { "$root/links" }
+    if links != local {
+        for mount in plan.mounts {
+            let p = lock.packages[mount.package]
+            if names.contains(p.name) { set_aside(root, p.sha512, mount.id)? }
+        }
+    }
+    let guard = pmblood.install.hold(root, .Shared)?
+    defer { let _ = try std.sys.Fs.close(move guard) }
     for name in names {
         let found = false
         for mount in plan.mounts {
@@ -126,6 +132,20 @@ pub fn rebuild(dir: str, names: Vec<str>)
         }
         if !found { fail pmblood.Error { message: "this project does not use ${pmblood.lock.printable(name)}" } }
     }
+}
+
+/// Keeps the files of a package as they were downloaded, if the store has them only in the place
+/// called `id`, whose scripts are going to run.
+priv fn set_aside(root: str, sha512: str, id: str)
+    needs { std.sys.Fs, pmblood.posix.Posix }
+    fails { pmblood.Error, std.sys.IoError }
+{
+    let .Some(_) = pmblood.store.home_of(root, sha512) else { return }
+    let guard = pmblood.install.hold(root, .Exclusive)?
+    defer { let _ = try std.sys.Fs.close(move guard) }
+    let .Some(home) = pmblood.store.home_of(root, sha512) else { return }
+    if home.id != id || !pmblood.store.has_files(root, sha512) { return }
+    pmblood.store.detach(root, sha512)?
 }
 
 /// Gives a package its own copy of its files, because a script may change them and the store's are

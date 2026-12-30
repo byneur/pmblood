@@ -118,10 +118,22 @@ priv fn set_up(site: pmblood.store.Site, lock: pmblood.lock.Lock, plan: pmblood.
     }
     // Largest first, so no thread is left alone with a large one at the end.
     stored.sort_by { a, b => b.size.cmp(a.size) }
-    let downloads = absent.len()
     if stored.len() > 0 {
-        first_error(std.tasks.par_map_dynamic(stored.view_of(), 1, { job => pmblood.store.install_stored(site, job) }))?
+        let outcomes = std.tasks.par_map_dynamic(stored.view_of(), 1, { job => pmblood.store.install_stored(site, job) })
+        let i: u64 = 0
+        for job in move stored {
+            match outcomes[i] {
+                .Ready => (),
+                .Gone => {
+                    job.broken = true
+                    absent.push(move job)
+                },
+                .Failed(message) => fail pmblood.Error { message: message.clone() },
+            }
+            i += 1
+        }
     }
+    let downloads = absent.len()
     if downloads > 0 { fetch(site, move absent, 1)? }
     downloads
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- Installs from scratch take about 8% less time and use about 10% less CPU. The store has the files of each package in one folder instead of two, which leaves it with almost half as many files and folders.
+- `pmblood rebuild` waits until other installs finish before it runs the scripts.
+- It works with the store that you already have. If you go back to 0.1.1 and run its `pmblood prune`, run `pmblood verify` with it too.
+
 ## 0.1.1
 
 - Installs from scratch take about 15% less time and use about 18% less CPU. [How it compares now](https://github.com/byneur/pmblood#performance).

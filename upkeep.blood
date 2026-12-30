@@ -1,6 +1,15 @@
 /// `pmblood verify` and `pmblood prune`: looking after the store.
 namespace pmblood.upkeep
 
+/// A package version that the store has.
+priv struct Entry {
+    sha512: str
+    /// Where it leads: see `pmblood.store.home_of`.
+    home: Option<pmblood.store.Home>
+    /// The folder with its files.
+    dir: str
+}
+
 /// Finds stored packages with files that changed or vanished after pmblood checked them, and drops
 /// those packages, so the next install brings them again. Projects share the store's files, so
 /// editing one inside a `node_modules` changes it for all of them. The index is written after the
@@ -9,19 +18,29 @@ namespace pmblood.upkeep
 pub fn verify(root: str) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let guard = pmblood.install.hold(root, .Exclusive)?
     defer { let _ = try std.sys.Fs.close(move guard) }
-    let all = stored(root)?
-    let changes = std.tasks.par_map_dynamic(all.view_of(), 8, { sha512 => changed_file(root, sha512, pmblood.store.entry_path(root, sha512)) })
     let ready = mounts(root)?
+    let all: Vec<Entry> = []
+    for entry in move stored(root)? {
+        if !std.sys.Fs.exists(entry.dir)? && !is_ready(root, entry)? {
+            // Its place is gone, or an install died before it had one.
+            if move_home(root, entry, ready)? is .Some(home) {
+                all.push(entry_of(root, entry.sha512, .Some(home)))
+            } else { drop_package(root, entry.sha512)? }
+            continue
+        }
+        all.push(move entry)
+    }
+    let changes = std.tasks.par_map_dynamic(all.view_of(), 8, { entry => changed_file(root, entry.sha512, entry.dir) })
     // The first 16 digits of a tarball's hash are in the name of each place where it is set up.
     let known: Map<str, u64> = Map.new()
-    for i in 0..all.len() { known.insert(all[i][0..16].clone(), i) }
+    for i in 0..all.len() { known.insert(all[i].sha512[0..16].clone(), i) }
     let broken = std.tasks.par_map_dynamic(ready.view_of(), 8, { id =>
         // Its own install scripts changed it, as asked.
         if std.sys.Fs.exists("$root/links/$id/${pmblood.run.BUILT}") ?? false { return "" }
         let .Some(i) = known.lookup(hash_in(id)) else { return "$id: its package is not in the store" }
-        let name = name_in(id)
-        if !changes[i].is_empty() || name.is_empty() { return changes[i].clone() }
-        changed_file(root, all[i], "$root/links/$id/node_modules/$name")
+        let dir = "$root/links/$id/node_modules/${name_in(id)}"
+        if !changes[i].is_empty() || dir == all[i].dir || name_in(id).is_empty() { return changes[i].clone() }
+        changed_file(root, all[i].sha512, dir)
     })
     let shown: Set<str> = Set.new()
     let out = ""
@@ -35,7 +54,7 @@ pub fn verify(root: str) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks } fai
     let dropped = unusable.len()
     for i in 0..all.len() {
         if changes[i].is_empty() { continue }
-        drop_package(root, all[i])?
+        drop_package(root, all[i].sha512)?
         if shown.insert(changes[i].clone()) {
             out.push("changed: ${pmblood.lock.printable(changes[i])}\n")
             dropped += 1
@@ -47,26 +66,85 @@ pub fn verify(root: str) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks } fai
 }
 
 /// Deletes the packages that no project uses any more.
-pub fn prune(root: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn prune(root: str) -> str needs { std.sys.Fs, std.tasks.Tasks, pmblood.posix.Posix } fails { pmblood.Error, std.sys.IoError } {
     let guard = pmblood.install.hold(root, .Exclusive)?
     defer { let _ = try std.sys.Fs.close(move guard) }
     // Nobody else is using the store, so these are from installs that died, and count as a use.
     for entry in std.sys.Fs.list(root)? { if entry.name.starts_with("tmp-") { std.sys.Fs.remove_tree("$root/${entry.name}")? } }
     let used = used_mounts(root)?
-    let unused: Vec<str> = []
-    for id in mounts(root)? { if !used.contains(id) { unused.push(id.clone()) } }
-    drop_mounts(root, unused)?
+    let kept: Vec<str> = []
+    // The start of the hash of each package in use.
+    let digits: Set<str> = Set.new()
+    for id in used.items_view() {
+        kept.push(id.clone())
+        let _ = digits.insert(hash_in(id))
+    }
     let all = stored(root)?
-    let sizes = std.tasks.par_map_dynamic(all.view_of(), 8, { sha512 => unused_size(root, sha512) })
+    let count = all.len()
+    // The entries that lose their place, or that never had one.
+    let loose: Vec<Entry> = []
+    let homes: Set<str> = Set.new()
+    for entry in move all {
+        if entry.home is .Some(home) {
+            let _ = homes.insert(home.id.clone())
+            if used.contains(home.id) { continue }
+        } else if std.sys.Fs.exists(entry.dir)? {
+            if !digits.contains(entry.sha512[0..16]) { loose.push(move entry) }
+            continue
+        }
+        if move_home(root, entry, kept)? is .None { loose.push(move entry) }
+    }
+    let unused: Vec<str> = []
+    // Those with the only files of a package go last, once it is clear what else links to them.
+    let last: Vec<str> = []
+    for id in mounts(root)? {
+        if used.contains(id) { continue }
+        if homes.contains(id) { last.push(id.clone()) } else { unused.push(id.clone()) }
+    }
+    drop_mounts(root, unused)?
+    let sizes = std.tasks.par_map_dynamic(loose.view_of(), 8, { entry => unused_size(root, entry) })
+    for i in 0..loose.len() {
+        // A project installed with --local has them.
+        if sizes[i] is .None && loose[i].home is .Some(_) { pmblood.store.detach(root, loose[i].sha512)? }
+    }
+    drop_mounts(root, last)?
     let dropped: u64 = 0
     let freed: u64 = 0
-    for i in 0..all.len() {
+    for i in 0..loose.len() {
         let .Some(size) = sizes[i] else { continue }
-        drop_package(root, all[i])?
+        drop_package(root, loose[i].sha512)?
         dropped += 1
         freed += size
     }
-    "$dropped of ${all.len()} stored packages were unused; ${freed / 1048576} MiB freed\n"
+    "$dropped of $count stored packages were unused; ${freed / 1048576} MiB freed\n"
+}
+
+/// Whether the place that an entry leads to is there, even without the package inside.
+priv fn is_ready(root: str, entry: Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if entry.home is .Some(home) { std.sys.Fs.exists("$root/links/${home.id}")? } else { false }
+}
+
+/// Makes an entry lead to another place that has the same package, one of `ids`, if there is one.
+priv fn move_home(root: str, entry: Entry, ids: Vec<str>) -> Option<pmblood.store.Home>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    for id in ids {
+        let name = name_in(id)
+        if name.is_empty() || hash_in(id) != entry.sha512[0..16] { continue }
+        // The digits in the name are few, so the package and its version have to match too.
+        if entry.home is .Some(old) { if old.id == id || package_in(old.id) != package_in(id) { continue } }
+        if std.sys.Fs.exists("$root/links/$id/${pmblood.run.BUILT}")? { continue }
+        if !changed_file(root, entry.sha512, "$root/links/$id/node_modules/$name").is_empty() { continue }
+        let home = pmblood.store.Home { id: id.clone(), name }
+        let (pid, seed) = std.sys.Fs.temp_seed("pmblood")
+        let spare = "$root/tmp-$pid-$seed"
+        std.sys.Fs.make_dir_all(spare)?
+        pmblood.store.lead(root, entry.sha512, home, "$spare/0")?
+        std.sys.Fs.remove_tree(spare)?
+        return .Some(home)
+    }
+    .None
 }
 
 /// The packages set up for the projects that still exist, and everything those use.
@@ -132,15 +210,25 @@ pub fn name_in(id: str) -> str {
 /// The start of its tarball's hash: 16 digits, before a `-` and the last 40.
 pub fn hash_in(id: str) -> str { if id.len() < 58 { "" } else { id[id.len() - 57..id.len() - 41].clone() } }
 
-priv fn stored(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Vec<str> = []
+/// The package, its version and the start of its hash.
+priv fn package_in(id: str) -> str { if id.len() < 40 { "" } else { id[0..id.len() - 40].clone() } }
+
+priv fn stored(root: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
     if !std.sys.Fs.exists("$root/v2")? { return out }
     for group in std.sys.Fs.list("$root/v2")? {
         for entry in std.sys.Fs.list("$root/v2/${group.name}")? {
-            if entry.name.ends_with(".index") { out.push(entry.name[0..entry.name.len() - ".index".len()].clone()) }
+            if !entry.name.ends_with(".index") { continue }
+            let sha512: str = entry.name[0..entry.name.len() - ".index".len()].clone()
+            out.push(entry_of(root, sha512, pmblood.store.home_of(root, sha512)))
         }
     }
     out
+}
+
+priv fn entry_of(root: str, sha512: str, move home: Option<pmblood.store.Home>) -> Entry {
+    let dir = if home is .Some(at) { "$root/links/${at.id}/node_modules/${at.name}" } else { pmblood.store.entry_path(root, sha512) }
+    Entry { sha512: sha512.clone(), home, dir }
 }
 
 /// Deletes packages from `links`. A project that uses them may be out of sight, on a disk that is
@@ -186,17 +274,19 @@ pub fn changed_file(root: str, sha512: str, place: str) -> str needs { std.sys.F
 }
 
 /// How much deleting a package frees, or nothing if something still links to it.
-priv fn unused_size(root: str, sha512: str) -> Option<u64> needs { std.sys.Fs } {
+priv fn unused_size(root: str, entry: Entry) -> Option<u64> needs { std.sys.Fs } {
     let size: Option<Option<u64>> = try {
         let total: u64 = 0
-        for path in files(root, sha512, pmblood.store.entry_path(root, sha512))? {
+        let is_linked = false
+        for path in files(root, entry.sha512, entry.dir)? {
             let st = std.sys.Fs.lstat(path)?
-            if st.nlink != 1 { return .None }
+            if st.nlink != 1 { is_linked = true }
             total += st.len
         }
-        .Some(total)
+        if is_linked { .None } else { .Some(total) }
     }
-    size ?? .None
+    // With files missing, it is of no use to anyone if its place goes.
+    size ?? (if entry.home is .Some(_) { .Some(0) } else { .None })
 }
 
 priv fn last_part(path: str) -> str {
