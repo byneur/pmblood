@@ -123,7 +123,7 @@ node tests/hostile.js       # tarballs, lockfiles y repositorios maliciosos
 node tests/choose.js 100    # elige versiones en un registro inventado y en 100 proyectos al azar
 ```
 
-GitHub ejecuta todo esto en cada cambio, en x64 y en arm64. Una etiqueta como `v0.1.0` publica esa versión.
+GitHub ejecuta todo esto en cada cambio, en x64 y en arm64. El botón «Run workflow» de [Release](https://github.com/byneur/pmblood/actions/workflows/release.yml) publica la versión.
 
 | Archivo | Qué hace |
 |---|---|
