@@ -26,6 +26,7 @@ pmblood install          # install what pmblood.lock says; without one, choose t
 pmblood ci               # the same, but fail if there is no pmblood.lock
 pmblood install --prod   # without development dependencies
 pmblood add react        # add and install
+pmblood remove react     # remove it, and what only it needed
 pmblood update           # move to newer versions that package.json accepts
 pmblood run build        # a script from package.json
 pmblood rebuild esbuild  # run the install scripts of a package
