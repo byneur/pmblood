@@ -4,7 +4,7 @@
 
 The first version of pmblood, a dependency manager for npm projects written in Blood.
 
-- Installs 613 packages in 8 ms with everything cached. Bun takes 79 ms, pnpm 251 ms and npm 8.8 s. [How it was measured](https://github.com/byneur/pmblood#performance).
+- Installs 613 packages in 8 ms with everything cached. Bun takes 65 ms, pnpm 202 ms and npm 8 s. [How it was measured](https://github.com/byneur/pmblood#performance).
 - Chooses the versions by itself, by npm's rules, and does not need npm.
 - Stores each package once for all your projects.
 - Never runs install scripts, and waits 24 hours before it accepts a version published just now.

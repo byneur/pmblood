@@ -71,35 +71,35 @@ Tested with webpack, Vite, Next, Jest, ESLint, Babel, Tailwind, TypeScript, Pret
 
 ## Performance
 
-A project with 613 packages ([bench/project](bench/project)), median of 15 installs (9 from scratch, 7 without a lockfile, 1 to 3 with npm):
+A project with 613 packages ([bench/project](bench/project)), median of 45 installs when cached, 9 from scratch and 7 without a lockfile; 3 of each with npm:
 
 | | pmblood 0.1.0 | Bun 1.5.0 | pnpm 12.31.0 | npm 10.9.9 |
 |---|---|---|---|---|
-| Cached | 8 ms | 79 ms | 251 ms | 8,817 ms |
-| Cached, with a global store | 8 ms | 42 ms | 139 ms | has none |
-| Cached, with `--local` | 88 ms | – | – | – |
-| Nothing to do | 2 ms | 10 ms | 45 ms | 8,790 ms |
-| No lockfile, from scratch | 1,766 ms | 1,094 ms | 2,358 ms | 26,572 ms |
-| Only choosing versions | 887 ms | 664 ms | 2,183 ms | 16,451 ms |
-| Memory, choosing versions | 115 MiB | 168 MiB | 238 MiB | 437 MiB |
-| From scratch | 759 ms | 755 ms | 2,305 ms | 10,630 ms |
-| CPU, from scratch | 2,120 ms | 1,977 ms | 5,895 ms | 14,734 ms |
-| Memory, from scratch | 47 MiB | 76 MiB | 487 MiB | 444 MiB |
-| Memory, cached | 3 MiB | 16 MiB | 143 MiB | 828 MiB |
-| Disk | 480 MiB | 621 MiB | 541 MiB | 765 MiB |
+| Cached | 8 ms | 65 ms | 202 ms | 8,027 ms |
+| Cached, with a global store | 8 ms | 27 ms | 107 ms | has none |
+| Cached, with `--local` | 68 ms | – | – | – |
+| Nothing to do | 2 ms | 10 ms | 40 ms | 8,354 ms |
+| From scratch | 856 ms | 669 ms | 1,892 ms | 10,148 ms |
+| No lockfile, from scratch | 1,767 ms | 1,052 ms | 2,211 ms | 24,169 ms |
+| Only choosing versions | 859 ms | 634 ms | 2,150 ms | 14,430 ms |
+| CPU, from scratch | 2,414 ms | 1,718 ms | 4,803 ms | 14,158 ms |
+| Memory, cached | 3 MiB | 12 MiB | 145 MiB | 813 MiB |
+| Memory, from scratch | 38 MiB | 68 MiB | 499 MiB | 435 MiB |
+| Memory, choosing versions | 99 MiB | 163 MiB | 235 MiB | 437 MiB |
+| Disk | 480 MiB | 621 MiB | 531 MiB | 765 MiB |
 
 - **Cached** is where the difference is. Bun and pnpm also have a global store like pmblood's, but it is off by default: `BUN_INSTALL_GLOBAL_STORE=1` with `--linker isolated`, and `enableGlobalVirtualStore`.
-- **From scratch**, the network decides: pmblood and Bun tie, and pmblood uses a bit more CPU.
-- **Without a lockfile**, Bun wins. That only happens the first time, in a project that has none: from then on, `pmblood.lock` decides.
+- **From scratch**, Bun is faster and uses less CPU; pmblood uses less memory.
+- **Without a lockfile**, Bun is faster too. That only happens the first time, in a project that has none: from then on, `pmblood.lock` decides.
 - **With `--local`**, which Next 15 and React Native need, pmblood is about as fast as Bun, not faster.
 - **Disk:** part of the saving comes from leaving out the binaries for musl, which are of no use on a glibc system.
 
-None of them ran install scripts. Results vary from one measurement to the next: Bun with its global store has taken between 29 and 42 ms.
+None of them ran install scripts. Results vary from one measurement to the next: on this machine, Bun has taken between 62 and 88 ms when cached, and between 26 and 42 ms with its global store.
 
-These figures come from a single machine: x64 Linux with 4 cores, on 29 December 2026. To measure on yours, with Python 3.9 or later:
+These figures come from a single machine, with the published executable: x64 Linux with 4 cores, on 30 December 2026. To measure on yours, with Python 3.9 or later:
 
 ```sh
-python3 bench/measure.py --rounds 15
+python3 bench/measure.py --rounds 15 warm noop cold choose new
 ```
 
 ## Security
@@ -120,7 +120,9 @@ python3 bench/measure.py --rounds 15
 ## What it does not do yet
 
 - npm packages that depend on a folder in your own repository.
-- Dependencies from git or folders, v1 lockfiles, packages without SHA-512.
+- Dependencies from git, folders or URLs, and packages without SHA-512.
+- Lockfiles from Yarn, pnpm or Bun, and `pnpm-workspace.yaml`: pmblood ignores them and chooses the versions again.
+- Lockfiles from npm 6 or older: delete them, and pmblood chooses the versions again.
 - Private registries with a password or a token.
 - Windows. macOS is untested.
 
