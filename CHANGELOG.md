@@ -1,14 +1,14 @@
-# Cambios
+# Changelog
 
 ## 0.1.0
 
-Primera versión de pmblood, un gestor de dependencias para proyectos de npm escrito en Blood.
+The first version of pmblood, a dependency manager for npm projects written in Blood.
 
-- Instala 613 paquetes en 8 ms con todo en caché. Bun tarda 79 ms, pnpm 251 ms y npm 8,8 s. [Cómo se ha medido](https://github.com/byneur/pmblood#rendimiento).
-- Elige las versiones por su cuenta, con las reglas de npm, y no necesita npm.
-- Guarda cada paquete una sola vez para todos tus proyectos.
-- Nunca ejecuta scripts de instalación, y espera 24 horas antes de aceptar una versión recién publicada.
+- Installs 613 packages in 8 ms with everything cached. Bun takes 79 ms, pnpm 251 ms and npm 8.8 s. [How it was measured](https://github.com/byneur/pmblood#performance).
+- Chooses the versions by itself, by npm's rules, and does not need npm.
+- Stores each package once for all your projects.
+- Never runs install scripts, and waits 24 hours before it accepts a version published just now.
 
-[Cómo instalarlo](https://github.com/byneur/pmblood#instalar-pmblood). Los ejecutables sirven para cualquier Linux x64 o arm64 con `curl` 7.75 o posterior.
+[How to install it](https://github.com/byneur/pmblood#install-pmblood). The executables work on any x64 or arm64 Linux with `curl` 7.75 or later.
 
-Es experimental. Todavía no admite dependencias de git, registros con contraseña ni Windows, y no se ha probado en macOS.
+It is experimental. It does not support git dependencies, registries with a password or Windows yet, and it is untested on macOS.
