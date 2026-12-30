@@ -96,7 +96,7 @@ A project with 613 packages ([bench/project](bench/project)), median of 45 insta
 
 None of them ran install scripts. Results vary from one measurement to the next: on this machine, Bun has taken between 62 and 88 ms when cached, and between 26 and 42 ms with its global store.
 
-These figures come from a single machine, with the published executable: x64 Linux with 4 cores, on 30 December 2026. What 0.1.1 changes is the installs from scratch, so only those four rows were measured again, for pmblood and Bun. To measure on yours, with Python 3.9 or later:
+These figures come from a single machine, with the published executable: x64 Linux with 4 cores, on 30 December 2026. What 0.1.1 changes is the installs from scratch, so only those four rows were measured again, for pmblood and Bun, with 15 installs, or 9 without a lockfile. To measure on yours, with Python 3.9 or later:
 
 ```sh
 python3 bench/measure.py --rounds 15 warm noop cold choose new
