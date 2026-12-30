@@ -22,16 +22,27 @@ To build it yourself, with Blood 0.0.26: `blood build pmblood.main -o pmblood`.
 ## Usage
 
 ```sh
-pmblood install          # install what pmblood.lock says; without one, choose the versions and write it
-pmblood ci               # the same, but fail if there is no pmblood.lock
-pmblood install --prod   # without development dependencies
-pmblood add react        # add and install
-pmblood remove react     # remove it, and what only it needed
-pmblood update           # move to newer versions that package.json accepts
-pmblood run build        # a script from package.json
-pmblood rebuild esbuild  # run the install scripts of a package
-pmblood audit            # known vulnerabilities
-pmblood help             # all the commands
+pmblood install              # install what pmblood.lock says; without one, choose the versions and write it
+pmblood ci                   # the same, but fail if there is no pmblood.lock
+pmblood install --prod       # without development dependencies
+pmblood install --force      # again, even over a node_modules that pmblood did not make
+
+pmblood add react            # add and install
+pmblood add -D typescript    # only for development
+pmblood remove react         # remove it, and what only it needed
+pmblood update               # move to newer versions that package.json accepts
+pmblood update react         # only this one
+pmblood lock                 # choose versions and write pmblood.lock, without installing
+pmblood import               # write pmblood.lock again from package-lock.json
+
+pmblood run build            # a script from package.json
+pmblood exec tsc --version   # a command from an installed package
+pmblood rebuild esbuild      # run the install scripts of a package
+pmblood audit                # known vulnerabilities
+
+pmblood verify               # find packages in the store that have changed
+pmblood prune                # delete from the store what no project uses
+pmblood help                 # all the commands and options
 ```
 
 In an npm project, just run `pmblood install`: the first time, it writes `pmblood.lock` with the exact versions in `package-lock.json`. You can delete npm's lockfile after that, because pmblood no longer reads it.
