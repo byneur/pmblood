@@ -9,7 +9,12 @@ pub shareable extern service Posix {
     priv fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
     priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
     priv fn close(fd: i32) -> i32 = "close"
+    priv fn setpriority(which: i32, who: u32, nice: i32) -> i32 = "setpriority"
 }
+
+/// Lets the other threads go first when there are more than processors. On Linux this is for the
+/// calling thread alone. If it cannot be, nothing is lost but time.
+pub fn give_way() needs { Posix } { let _ = Posix.setpriority(0, 0, 3) }
 
 /// `path` as C wants it.
 pub fn c_path(path: str) -> Vec<u8> {
@@ -55,14 +60,8 @@ pub fn link(from_dir: i32, to_dir: i32, path: [u8]) needs { Posix } fails { std.
     let _ = Posix.linkat(from_dir, path, to_dir, path, 0)?
 }
 
-/// Adds up to `max` bytes to `into` and answers how many, or 0 at the end.
-pub fn read(fd: i32, mut into: std.bytes.Bytes, max: u64) -> u64 needs { Posix } fails { std.os.Errno } {
-    let at = into.len()
-    into.resize(at + max, 0)
-    let n = Posix.read(fd, mut into.slice_mut(at, at + max))?.to_u64()
-    into.truncate(at + n)
-    n
-}
+/// Fills `into` from its start with what there is, and answers how many bytes, or 0 at the end.
+pub fn read(fd: i32, mut into: [u8]) -> u64 needs { Posix } fails { std.os.Errno } { Posix.read(fd, mut into)?.to_u64() }
 
 pub fn write_all(fd: i32, bytes: [u8]) needs { Posix } fails { std.os.Errno } {
     let at: u64 = 0

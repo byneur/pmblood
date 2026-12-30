@@ -73,18 +73,18 @@ Tested with webpack, Vite, Next, Jest, ESLint, Babel, Tailwind, TypeScript, Pret
 
 A project with 613 packages ([bench/project](bench/project)), median of 45 installs when cached, 9 from scratch and 7 without a lockfile; 3 of each with npm:
 
-| | pmblood 0.1.0 | Bun 1.5.0 | pnpm 12.31.0 | npm 10.9.9 |
+| | pmblood 0.1.1 | Bun 1.5.0 | pnpm 12.31.0 | npm 10.9.9 |
 |---|---|---|---|---|
 | Cached | 8 ms | 65 ms | 202 ms | 8,027 ms |
 | Cached, with a global store | 8 ms | 27 ms | 107 ms | has none |
 | Cached, with `--local` | 68 ms | – | – | – |
 | Nothing to do | 2 ms | 10 ms | 40 ms | 8,354 ms |
-| From scratch | 856 ms | 669 ms | 1,892 ms | 10,148 ms |
-| No lockfile, from scratch | 1,767 ms | 1,052 ms | 2,211 ms | 24,169 ms |
+| From scratch | 721 ms | 648 ms | 1,892 ms | 10,148 ms |
+| No lockfile, from scratch | 1,651 ms | 968 ms | 2,211 ms | 24,169 ms |
 | Only choosing versions | 859 ms | 634 ms | 2,150 ms | 14,430 ms |
-| CPU, from scratch | 2,414 ms | 1,718 ms | 4,803 ms | 14,158 ms |
+| CPU, from scratch | 2,015 ms | 1,693 ms | 4,803 ms | 14,158 ms |
 | Memory, cached | 3 MiB | 12 MiB | 145 MiB | 813 MiB |
-| Memory, from scratch | 38 MiB | 68 MiB | 499 MiB | 435 MiB |
+| Memory, from scratch | 56 MiB | 62 MiB | 499 MiB | 435 MiB |
 | Memory, choosing versions | 99 MiB | 163 MiB | 235 MiB | 437 MiB |
 | Disk | 480 MiB | 621 MiB | 531 MiB | 765 MiB |
 
@@ -96,7 +96,7 @@ A project with 613 packages ([bench/project](bench/project)), median of 45 insta
 
 None of them ran install scripts. Results vary from one measurement to the next: on this machine, Bun has taken between 62 and 88 ms when cached, and between 26 and 42 ms with its global store.
 
-These figures come from a single machine, with the published executable: x64 Linux with 4 cores, on 30 December 2026. To measure on yours, with Python 3.9 or later:
+These figures come from a single machine, with the published executable: x64 Linux with 4 cores, on 30 December 2026. What 0.1.1 changes is the installs from scratch, so only those four rows were measured again, for pmblood and Bun. To measure on yours, with Python 3.9 or later:
 
 ```sh
 python3 bench/measure.py --rounds 15 warm noop cold choose new
@@ -151,6 +151,7 @@ GitHub runs all of this on every change, on x64 and arm64. The "Run workflow" bu
 | `graph.blood` | Picks the packages for this machine and names them in the store |
 | `install.blood` | The order of an install, and the change of `node_modules` |
 | `store.blood` | Downloads, checks, unpacks and sets up the packages |
+| `inflate.blood` | Decompresses the large ones |
 | `run.blood`, `audit.blood`, `upkeep.blood` | `run`, `exec` and `rebuild`; `audit`; `verify` and `prune` |
 | `curl.blood`, `posix.blood` | Downloads; system calls |
 

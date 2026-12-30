@@ -1,0 +1,546 @@
+/// Decompresses gzip in pieces, into memory that the caller keeps and reuses. This is for the few
+/// packages too large to unpack in one go, which decide how long an install from scratch takes: with
+/// the standard library, it takes some 10% longer.
+namespace pmblood.inflate
+
+/// How far back a match may reach.
+pub const HISTORY: u64 = 32_768
+/// Where the output starts in the window. The history is just before it. No distance that fits in
+/// two bytes, plus as much again, can go below zero from here, so the copies need no check. What
+/// is below the history is never touched, so it takes no memory.
+pub const START: u64 = 131_072
+/// How much comes out at a time.
+pub const ROOM: u64 = 262_144
+/// The fast loop may write this far past the last place where it starts a match.
+const SLACK: u64 = 352
+/// How long the window that `run` fills must be.
+pub const WINDOW: u64 = 393_568
+/// How much is read at a time, and how many zeros follow the last byte of the file.
+const FEED: u64 = 65_536
+const PAD: u64 = 1_024
+/// No header is longer, so with this much at hand it can be read without looking for more.
+const HEADER: u64 = 512
+
+/// A table is looked up with this many bits, and then, for longer codes, with the rest of 15.
+const LIT_BITS: u64 = 11
+const STEPS: u64 = 1u64 << LIT_BITS
+const DEEP: u64 = (1u64 << (15 - LIT_BITS)) - 1
+const DIST_BITS: u64 = 10
+/// 2048, and at most 143 tables of 16 for the codes of 12 to 15 bits, because each has two or more.
+const LIT_SIZE: u64 = 4_336
+/// 1024, and at most 15 tables of 32.
+const DIST_SIZE: u64 = 1_504
+
+// What a table says of some bits. The lowest five bits are always how many it uses.
+/// A literal, in the byte from bit 8.
+const LITERAL: u32 = 0x8000_0000
+/// The end of the block, another table, whose place is in the bits from 8, or no code at all.
+/// Without any of these, it is a length or a distance: the base is in the bits from 14, and how many
+/// bits to add to it, in those from 8.
+const SPECIAL: u32 = 0x4000_0000
+const END: u32 = 0x2000_0000
+const DEEPER: u32 = 0x1000_0000
+
+// A step does as much as eleven bits can say: up to two literals, and then a match, all without a
+// branch, because the processor cannot guess which comes next. Bits 0 to 5 are how many bits it uses,
+// and 8 to 13, how many of them come before those to add to the distance. The literals are in the
+// bytes from 16, and how many, in 32 and 33. The length of the match is in 40 to 45, and the base
+// of its distance, from 48. Without a match, those are 0 and `ASIDE`: the bytes copied do not count.
+/// The table has no step for these bits.
+const NO_STEP: u64 = 0x8000_0000_0000_0000
+/// Where a step without a match copies from. Closer, the processor would have to wait for bytes that it
+/// has just written, and that takes longer than everything else.
+const ASIDE: u64 = 1_000
+/// A step copies this many bytes, whatever the length of its match.
+const REACH: u64 = 32
+const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_MORE: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DIST_MORE: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The file is not gzip, or it is cut or damaged, or unpacks to more than it may.
+@derive(Copy)
+pub struct Damaged {}
+
+/// What `run` keeps from one file to the next: only memory.
+pub struct Tables {
+    priv lit: Vec<u32>
+    priv dist: Vec<u32>
+    priv steps: Vec<u64>
+    priv feed: Vec<u8>
+}
+
+pub fn Tables.new() -> Tables {
+    let lit: Vec<u32> = []
+    let dist: Vec<u32> = []
+    for _ in 0..LIT_SIZE { lit.push(0) }
+    for _ in 0..DIST_SIZE { dist.push(0) }
+    let steps: Vec<u64> = []
+    for _ in 0..STEPS { steps.push(NO_STEP) }
+    Tables { lit, dist, steps, feed: std.Vec.zeroed_u8(FEED + PAD) }
+}
+
+/// Where the reading is.
+@derive(Copy)
+priv struct Source {
+    /// The next byte of `feed` to load, and where its bytes end.
+    at: u64 = 0
+    end: u64 = 0
+    /// Bits already loaded, the next one lowest, and how many.
+    hold: u64 = 0
+    count: u64 = 0
+    /// Whether the file has ended. Then zeros follow its last byte, so loading more always works.
+    done: bool = false
+}
+
+/// How `matches` ended.
+@derive(Copy)
+priv enum Stop { More, End, Bad }
+
+/// Which codes a table is for.
+@derive(Copy)
+priv enum Kind { Lengths, Literals, Distances }
+
+/// Moves what is left of `feed` to its start and reads more after it.
+priv fn top_up(mut feed: Vec<u8>, mut src: Source, next: (mut [u8]) -> Option<u64> from { next }) fails { Damaged } {
+    // Past the end there is nothing but zeros, and someone used them.
+    if src.done { fail Damaged {} }
+    // The bits already loaded came from the last eight bytes, and `align` may give them back.
+    let start = src.at - std.num.min(src.at, 8)
+    let left = src.end - start
+    feed.copy_within(0, start, left)
+    let .Some(got) = next(mut feed[left..FEED]) else { fail Damaged {} }
+    src.at -= start
+    src.end = left + got
+    src.done = src.end < FEED
+    if src.done { std.slice.fill(mut feed[src.end..src.end + PAD], 0) }
+}
+
+/// Whether bits were used that the file does not have.
+priv fn is_cut(src: Source) -> bool { src.at * 8 > src.end * 8 + src.count }
+
+/// Loads whole bytes until there are at least 56 bits. Above them, `hold` may already have some bits
+/// of the next byte, which are the same when it is loaded.
+@overflow(wrap)
+priv fn load(feed: [u8], mut src: Source) {
+    src.hold |= std.bytes.load_u64_le(feed, src.at) << (src.count & 63)
+    src.at += (63 ^ (src.count & 63)) >> 3
+    src.count |= 56
+}
+
+/// The next `n` bits, up to 32.
+priv fn take(feed: [u8], mut src: Source, n: u64) -> u64 {
+    if src.count < n { load(feed, mut src) }
+    let bits = src.hold & ((1u64 << n) - 1)
+    src.hold >>= n
+    src.count -= n
+    bits
+}
+
+/// Goes to the next whole byte and gives back the bytes that were loaded.
+priv fn align(mut src: Source) {
+    src.at -= src.count >> 3
+    src.hold = 0
+    src.count = 0
+}
+
+/// What a table says of the code of `symbol`, which has `n` bits.
+priv fn entry(kind: Kind, symbol: u64, n: u32) -> u32 {
+    match kind {
+        .Lengths => symbol.to_u32() << 16 | n,
+        .Literals => if symbol < 256 {
+            LITERAL | symbol.to_u32() << 8 | n
+        } else if symbol == 256 {
+            SPECIAL | END | n
+        } else if symbol < 286 {
+            let more = LENGTH_MORE[symbol - 257].to_u32()
+            LENGTH_BASE[symbol - 257].to_u32() << 14 | more << 8 | (n + more)
+        } else { SPECIAL },
+        .Distances => if symbol < 30 {
+            let more = DIST_MORE[symbol].to_u32()
+            DIST_BASE[symbol].to_u32() << 14 | more << 8 | (n + more)
+        } else { SPECIAL },
+    }
+}
+
+/// Fills a table, looked up with `bits` bits, from how long the code of each symbol is.
+priv fn build(kind: Kind, lengths: [u8], bits: u64, mut table: [u32]) fails { Damaged } {
+    let counts: [u64; 16] = [0; 16]
+    for n in lengths { counts[n.to_u64()] += 1 }
+    counts[0] = 0
+    // The codes must take all the room there is, except one alone, of one bit, or none.
+    let used: u64 = 0
+    let codes: u64 = 0
+    for n in 1..16 {
+        used += counts[n] << (15 - n)
+        codes += counts[n]
+    }
+    let alone = codes == 0 || codes == 1 && counts[1] == 1 && !(kind is .Lengths)
+    if used > 32_768 || used < 32_768 && !alone { fail Damaged {} }
+
+    for i in 0..table.len() { table[i] = SPECIAL }
+    let following: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    for n in 1..16 {
+        code = (code + counts[n - 1]) << 1
+        following[n] = code
+    }
+    let size: u64 = 1u64 << bits
+    let deep: u64 = 1u64 << (15 - bits)
+    let free = size
+    for symbol in 0..lengths.len() {
+        let n = lengths[symbol].to_u64()
+        if n == 0 { continue }
+        // The first bit of a code comes first, so it goes lowest.
+        let code = following[n].reverse_bits() >> (64 - n)
+        following[n] += 1
+        let what = entry(kind, symbol, n.to_u32())
+        if n <= bits {
+            let i = code
+            while i < size {
+                table[i] = what
+                i += 1u64 << n
+            }
+            continue
+        }
+        let root = code & (size - 1)
+        if table[root] & DEEPER == 0 {
+            table[root] = SPECIAL | DEEPER | free.to_u32() << 8
+            free += deep
+            if free > table.len() { fail Damaged {} }
+        }
+        let place = (table[root] >> 8 & 0xffff).to_u64()
+        let i = code >> bits
+        while i < deep {
+            table[place + i] = what
+            i += 1u64 << (n - bits)
+        }
+    }
+}
+
+/// Fills the table of steps from the other two.
+@inline(never)
+@overflow(wrap)
+priv fn plan(lit: [u32], dist: [u32], mut steps: [u64]) {
+    if lit.len() < STEPS || dist.len() < 1024 || steps.len() < STEPS { return }
+    // Going up, what follows a literal is there already, because its bits make a smaller number.
+    // The first has nothing before it: all its bits are zeros, so it follows itself.
+    for i in 0u64..STEPS {
+        let e = lit[i].to_u64()
+        let n = e & 31
+        let step = NO_STEP
+        if e >= 0x8000_0000 {
+            let front = (e >> 8 & 0xff) << 16
+            let rest = i >> n & (STEPS - 1)
+            let then = if rest < i { steps[rest] } else { NO_STEP }
+            let after = lit[rest].to_u64()
+            let both = n + (after & 31)
+            // Three ways to do it, from the one that does least to the one that does most.
+            step = ASIDE << 48 | 1u64 << 32 | front | n << 8 | n
+            let two = ASIDE << 48 | 2u64 << 32 | (after >> 8 & 0xff) << 24 | front | both << 8 | both
+            step = if after >= 0x8000_0000 && both <= LIT_BITS { two } else { step }
+            let more = (then & 0xffff_ff03_0000_3f3f) + (n << 8 | n) + (1u64 << 32) + front + ((then & 0xff_0000) << 8)
+            step = if then & 0x8000_0002_0000_0000 == 0 && n + (then >> 8 & 63) <= LIT_BITS { more } else { step }
+        } else if e < 0x4000_0000 {
+            let more = e >> 8 & 31
+            let length = (e >> 14) + ((i >> ((n - more) & 63)) & ((1u64 << more) - 1))
+            let d = dist[i >> n & 1023].to_u64()
+            let far = d >> 8 & 31
+            let before = n + (d & 31) - far
+            let base = d >> 14
+            // The copy takes bytes that must be there already.
+            let good = length <= REACH && base >= length && before <= LIT_BITS && d < 0x4000_0000
+            step = if good { base << 48 | length << 40 | before << 8 | (before + far) } else { NO_STEP }
+        }
+        steps[i] = step
+    }
+}
+
+/// Reads the codes of a block that brings its own.
+priv fn read_codes(mut tables: Tables, mut src: Source) fails { Damaged } {
+    let feed: [u8] = tables.feed.view_of()
+    let literals = take(feed, mut src, 5) + 257
+    let distances = take(feed, mut src, 5) + 1
+    let count = take(feed, mut src, 4) + 4
+    if literals > 286 || distances > 30 { fail Damaged {} }
+    let lengths: [u8; 320] = [0; 320]
+    for i in 0..count { lengths[CODE_ORDER[i].to_u64()] = take(feed, mut src, 3).to_u8() }
+    build(.Lengths, lengths[0..19], 7, mut tables.dist[0..128])?
+    let all = literals + distances
+    let i: u64 = 0
+    let last: u8 = 0
+    let known: [u8; 320] = [0; 320]
+    while i < all {
+        // Look at seven bits, but use only those of the code.
+        if src.count < 7 { load(feed, mut src) }
+        let what = tables.dist[src.hold & 127]
+        if what & SPECIAL != 0 { fail Damaged {} }
+        let _ = take(feed, mut src, (what & 31).to_u64())
+        let symbol = what >> 16
+        if symbol < 16 {
+            last = symbol.to_u8()
+            known[i] = last
+            i += 1
+            continue
+        }
+        if symbol == 16 && i == 0 { fail Damaged {} }
+        if symbol != 16 { last = 0 }
+        let times = if symbol == 16 { 3 + take(feed, mut src, 2) } else if symbol == 17 { 3 + take(feed, mut src, 3) } else { 11 + take(feed, mut src, 7) }
+        if i + times > all { fail Damaged {} }
+        for _ in 0..times {
+            known[i] = last
+            i += 1
+        }
+    }
+    if known[256] == 0 { fail Damaged {} }
+    build(.Literals, known[0..literals], LIT_BITS, mut tables.lit[0..LIT_SIZE])?
+    build(.Distances, known[literals..all], DIST_BITS, mut tables.dist[0..DIST_SIZE])?
+}
+
+/// The codes of a block that brings none.
+priv fn fixed_codes(mut tables: Tables) fails { Damaged } {
+    let lengths: [u8; 288] = [8; 288]
+    for i in 144..256 { lengths[i] = 9 }
+    for i in 256..280 { lengths[i] = 7 }
+    build(.Literals, lengths, LIT_BITS, mut tables.lit[0..LIT_SIZE])?
+    let distances: [u8; 32] = [5; 32]
+    build(.Distances, distances, DIST_BITS, mut tables.dist[0..DIST_SIZE])?
+}
+
+/// Copies `length` bytes from `distance` bytes back, when the two overlap within 32 bytes.
+@inline(never)
+@overflow(wrap)
+priv fn repeat(mut out: [u8], at: u64, distance: u64, length: u64) {
+    for i in at..at + length { out[i] = out[i - distance] }
+}
+
+/// Decodes until `feed` has less than 16 bytes from `stop`, or `out` reaches `limit`, or the block ends.
+/// `low` is the first byte that a match may reach. With `steps`, all 32,768 before `to` must be there.
+@inline(never)
+@overflow(wrap)
+priv fn decode(
+    feed: [u8], stop: u64, mut src: Source, lit: [u32], dist: [u32], steps: [u64], quick: bool, low: u64,
+    mut out: [u8], limit: u64, mut to: u64,
+) -> Stop {
+    let out_len = out.len()
+    if feed.len() < 16 || stop > feed.len() - 16 || out_len < SLACK || limit > out_len - SLACK { return .Bad }
+    if out_len > 1u64 << 40 || lit.len() < STEPS || dist.len() < 1024 || steps.len() < STEPS { return .Bad }
+    if src.count > 63 || to < START { return .Bad }
+    let at = src.at
+    let hold = src.hold
+    let count = src.count
+    let pos = to
+    let result: Stop = .More
+    // The next step is looked up before more bits are loaded, so that it does not wait for them.
+    let s = steps[hold & (STEPS - 1)]
+    while pos < limit && at <= stop && pos >= START {
+        let known = count
+        hold |= std.bytes.load_u64_le(feed, at) << (count & 63)
+        at += (63 ^ (count & 63)) >> 3
+        count |= 56
+        if known < LIT_BITS { s = steps[hold & (STEPS - 1)] }
+        if quick && s < NO_STEP {
+            // Two steps use 48 bits at most.
+            std.bytes.store_u16_le_slice(mut out, pos, (s >> 16 & 0xffff).to_u16())
+            pos += s >> 32 & 3
+            let before = s >> 8 & 63
+            let extra = (hold >> before) & ((1u64 << ((s & 63) - before & 63)) - 1) & 0xffff
+            std.simd.u8x32.store(std.simd.u8x32.load(out, pos - (s >> 48) - extra), mut out, pos)
+            pos += s >> 40 & 63
+            hold >>= s & 63
+            count -= s & 63
+            s = steps[hold & (STEPS - 1)]
+            if s < NO_STEP {
+                std.bytes.store_u16_le_slice(mut out, pos, (s >> 16 & 0xffff).to_u16())
+                pos += s >> 32 & 3
+                let before = s >> 8 & 63
+                let extra = (hold >> before) & ((1u64 << ((s & 63) - before & 63)) - 1) & 0xffff
+                std.simd.u8x32.store(std.simd.u8x32.load(out, pos - (s >> 48) - extra), mut out, pos)
+                pos += s >> 40 & 63
+                hold >>= s & 63
+                count -= s & 63
+                s = steps[hold & (STEPS - 1)]
+            }
+            continue
+        }
+        let e = lit[hold & (STEPS - 1)].to_u64()
+        if e >= 0x4000_0000 && e < 0x8000_0000 && e & 0x1000_0000 != 0 {
+            let i = (e >> 8 & 0xffff) + (hold >> LIT_BITS & DEEP)
+            if i >= lit.len() { result = .Bad; break }
+            e = lit[i].to_u64()
+        }
+        if e >= 0x8000_0000 {
+            out[pos] = (e >> 8 & 0xff).to_u8()
+            pos += 1
+            hold >>= e & 31
+            count -= e & 31
+            s = steps[hold & (STEPS - 1)]
+            continue
+        }
+        if e >= 0x4000_0000 {
+            hold >>= e & 31
+            count -= e & 31
+            result = if e & 0x2000_0000 != 0 { .End } else { .Bad }
+            break
+        }
+        // A length and a distance use 48 bits at most.
+        let more = e >> 8 & 31
+        let length = (e >> 14) + ((hold >> (((e & 31) - more) & 63)) & ((1u64 << more) - 1))
+        hold >>= e & 31
+        count -= e & 31
+        let d = dist[hold & 1023].to_u64()
+        if d >= 0x4000_0000 {
+            let i = (d >> 8 & 0xffff) + (hold >> 10 & 31)
+            if d & 0x1000_0000 == 0 || i >= dist.len() { result = .Bad; break }
+            d = dist[i].to_u64()
+            if d >= 0x4000_0000 { result = .Bad; break }
+        }
+        let more = d >> 8 & 31
+        let distance = (d >> 14) + ((hold >> (((d & 31) - more) & 63)) & ((1u64 << more) - 1))
+        hold >>= d & 31
+        count -= d & 31
+        s = steps[hold & (STEPS - 1)]
+        if distance > pos - low || length > 258 { result = .Bad; break }
+        if distance >= 32 {
+            let from = pos - distance
+            let done: u64 = 0
+            while done < length {
+                std.simd.u8x32.store(std.simd.u8x32.load(out, from + done), mut out, pos + done)
+                done += 32
+            }
+        } else if distance == 1 {
+            let same = std.simd.u8x32.splat(out[pos - 1])
+            let done: u64 = 0
+            while done < length {
+                std.simd.u8x32.store(same, mut out, pos + done)
+                done += 32
+            }
+        } else { repeat(mut out, pos, distance, length) }
+        pos += length
+    }
+    src.at = at
+    src.hold = hold
+    src.count = count
+    to = pos
+    result
+}
+
+/// Skips the header of a gzip file.
+priv fn read_header(feed: [u8], mut src: Source) fails { Damaged } {
+    if src.at + 10 > src.end || feed[src.at] != 0x1f || feed[src.at + 1] != 0x8b || feed[src.at + 2] != 8 { fail Damaged {} }
+    let flags = feed[src.at + 3]
+    if flags & 0xe0 != 0 { fail Damaged {} }
+    src.at += 10
+    if flags & 4 != 0 {
+        if src.at + 2 > src.end { fail Damaged {} }
+        src.at += 2 + std.bytes.load_u16_le(feed, src.at).to_u64()
+    }
+    // A name and a comment, each up to a zero.
+    for flag in [8u8, 16u8] {
+        if flags & flag == 0 { continue }
+        while src.at < src.end && feed[src.at] != 0 { src.at += 1 }
+        src.at += 1
+    }
+    // A checksum of the header alone. The SHA-512 of the package covers it all.
+    if flags & 2 != 0 { src.at += 2 }
+    if src.at > src.end { fail Damaged {} }
+}
+
+/// Decompresses a gzip file. `next` fills what it is given with the next bytes, fewer only at the
+/// end, or answers nothing if it cannot. `emit` takes what comes out, from `START` to the place it is
+/// told, and must leave the last `HISTORY` bytes before that place just before `START`, in `window`, which has
+/// `WINDOW` bytes. Fails if the file unpacks to more than `max`.
+pub fn run(
+    mut tables: Tables, mut window: Vec<u8>, max: u64, next: (mut [u8]) -> Option<u64> from { next },
+    emit: (mut Vec<u8>, u64) -> () from { emit } fails E,
+) fails { Damaged, E } {
+    let src = Source {}
+    let total: u64 = 0
+    top_up(mut tables.feed, mut src, next)?
+    // A gzip file can be several, one after another.
+    loop {
+        read_header(tables.feed.view_of(), mut src)?
+        let crc: u32 = 0
+        let size: u64 = 0
+        let pos = START
+        let last = false
+        while !last {
+            if !src.done && src.end - src.at < HEADER { top_up(mut tables.feed, mut src, next)? }
+            last = take(tables.feed.view_of(), mut src, 1) == 1
+            let kind = take(tables.feed.view_of(), mut src, 2)
+            let stored: u64 = 0
+            if kind == 0 {
+                align(mut src)
+                let feed: [u8] = tables.feed.view_of()
+                stored = std.bytes.load_u16_le(feed, src.at).to_u64()
+                if stored ^ 0xffff != std.bytes.load_u16_le(feed, src.at + 2).to_u64() { fail Damaged {} }
+                src.at += 4
+            } else if kind == 1 { fixed_codes(mut tables)? } else if kind == 2 { read_codes(mut tables, mut src)? } else { fail Damaged {} }
+            if is_cut(src) { fail Damaged {} }
+            let planned = false
+            loop {
+                if pos >= START + ROOM {
+                    crc = std.hash.crc32_from(crc, window[START..pos])
+                    size += pos - START
+                    total += pos - START
+                    if total > max { fail Damaged {} }
+                    emit(mut window, pos)?
+                    pos = START
+                }
+                if kind == 0 {
+                    if stored == 0 { break }
+                    if src.at == src.end { top_up(mut tables.feed, mut src, next)? }
+                    let n = std.num.min(stored, std.num.min(src.end - src.at, START + ROOM - pos))
+                    if n == 0 { fail Damaged {} }
+                    let _ = std.slice.copy_bytes(mut window[pos..pos + n], tables.feed[src.at..src.at + n])
+                    src.at += n
+                    pos += n
+                    stored -= n
+                    continue
+                }
+                if !src.done && src.at + 16 > src.end { top_up(mut tables.feed, mut src, next)? }
+                let stop = if src.done { src.end + 16 } else { src.end - 16 }
+                if src.at > stop { fail Damaged {} }
+                let low = START - std.num.min(HISTORY, size)
+                // The steps trust that there are 32 KiB to copy from, so not at the start of a file.
+                let far = pos - low >= HISTORY
+                if far && !planned {
+                    plan(tables.lit.view_of(), tables.dist.view_of(), mut tables.steps[0..STEPS])
+                    planned = true
+                }
+                let limit = if far { START + ROOM } else { std.num.min(START + ROOM, low + HISTORY) }
+                match decode(
+                    tables.feed.view_of(), stop, mut src, tables.lit.view_of(), tables.dist.view_of(), tables.steps.view_of(),
+                    far, low, mut window[0..WINDOW], limit, mut pos,
+                ) {
+                    .More => (),
+                    .End => break,
+                    .Bad => fail Damaged {},
+                }
+            }
+        }
+        if is_cut(src) { fail Damaged {} }
+        align(mut src)
+        if pos > START {
+            crc = std.hash.crc32_from(crc, window[START..pos])
+            size += pos - START
+            total += pos - START
+            if total > max { fail Damaged {} }
+            emit(mut window, pos)?
+        }
+        if !src.done && src.end - src.at < HEADER { top_up(mut tables.feed, mut src, next)? }
+        let feed: [u8] = tables.feed.view_of()
+        if src.at + 8 > src.end || std.bytes.load_u32_le(feed, src.at) != crc { fail Damaged {} }
+        if std.bytes.load_u32_le(feed, src.at + 4).to_u64() != size & 0xffff_ffff { fail Damaged {} }
+        src.at += 8
+        // Zeros may follow the last one.
+        loop {
+            while src.at < src.end && tables.feed[src.at] == 0 { src.at += 1 }
+            if src.at < src.end { break }
+            if src.done { return }
+            top_up(mut tables.feed, mut src, next)?
+        }
+        if !src.done && src.end - src.at < HEADER { top_up(mut tables.feed, mut src, next)? }
+    }
+}

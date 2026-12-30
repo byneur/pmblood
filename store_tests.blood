@@ -31,17 +31,16 @@ priv fn try_unpack(hex: str, split: bool, sha512: Option<str>) -> str
     let root = "/tmp/pmblood-test-$pid-$seed"
     let _ = try std.sys.Fs.make_dir_all(root)
     defer { let _ = try std.sys.Fs.remove_tree(root) }
-    let sent: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let ready: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ready)
     try {
-        let index = unpack(job, "$root/p", split) { mut into =>
-            if sent.fetch_add(1, .AcqRel) > 0 { return .Some(0) }
-            into.push_bytes(bytes.view_of())
-            .Some(bytes.len())
-        }?
+        std.sys.Fs.write("$root/p.tgz", bytes)?
+        let index = unpack(job, "$root/p.tgz", "$root/p", split, ready, mut Scratch {})?
         if std.sys.Fs.exists("$root/evil") ?? true { return "escaped" }
         (index.to_str() ?? "").replace("\0", " ")
     } catch {
         pmblood.Error { message } => message,
+        std.sys.IoError { path, kind } => "$path: $kind",
         std.os.Errno { code } => "errno $code",
     }
 }

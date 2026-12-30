@@ -51,11 +51,12 @@ priv fn watch(path: str, config: str, more: Vec<str>, count: u64, last: bool, ea
     let reason = ""
     let failure = ""
     let failed: u64 = 0
+    let answered: u64 = 0
     // Failures that the caller expected.
     let fine: u64 = 0
     let refused = false
     let outcome = try {
-        while child.read_stderr_some(mut pending)? > 0 {
+        while answered < count && child.read_stderr_some(mut pending)? > 0 {
             let text = pending.to_str() ?? ""
             let end: u64 = 0
             for line in text.split("\n") {
@@ -69,6 +70,7 @@ priv fn watch(path: str, config: str, more: Vec<str>, count: u64, last: bool, ea
                 let number: Option<u64> = try std.num.parse_u64(words[2])
                 let .Some(n) = number else { continue }
                 if n >= count { continue }
+                answered += 1
                 let label = each(n, if words[1] == "0" { DONE } else { words[3] })
                 if words[1] == "0" { continue }
                 if label.is_empty() { fine += 1; continue }
@@ -82,9 +84,16 @@ priv fn watch(path: str, config: str, more: Vec<str>, count: u64, last: bool, ea
             pending.push_str(rest)
         }
     }
-    let status = std.sys.IoChild.wait(move child)?
-    outcome?
-    if status is .Code(0) || !refused && !last { return "" }
+    if answered == count {
+        // Every file is closed by now, and curl can take a whole second more to notice and leave.
+        std.sys.IoChild.abort(move child)
+        if failed == 0 { return "" }
+    } else {
+        let status = std.sys.IoChild.wait(move child)?
+        outcome?
+        if status is .Code(0) { return "" }
+    }
+    if !refused && !last { return "" }
     if failed == 0 { return if fine > 0 { "" } else { "curl stopped before it finished: $reason" } }
     if failed == 1 { failure } else { "$failure (and ${failed - 1} more)" }
 }

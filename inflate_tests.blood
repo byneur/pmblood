@@ -1,0 +1,91 @@
+/// Files made with zlib and by hand. More of them, 16,000 valid, cut and damaged ones, gave the same as
+/// with zlib.
+namespace pmblood.inflate
+
+/// `to be or not to be, that is the question. ` six times, in a block with the fixed codes.
+const FIXED: str = "1f8b08000000000002032bc957484a55c82f52c8cb2f5128017174144a32124b14328b8174aa4261696a7149667e9e1e447258a90400bfe8afa5fc000000"
+/// What `squares` makes, in a block with its own codes.
+const SQUARES: str = "1f8b0800000000000203edd4c991e338140540877020408a8bff8ecd7ba87660ee19d1d592486c7f411e638e6b7c63de63fdc6798feb1bf735de39e6718cb9f2795d799b115f8664ccfae5f3fdc6b9ae711ea36f6646fece8c78c7ba32e2cb8c6bdc4fe6af319f6fac336fbecc9923abccfbcc9395d9e7c8f0b932fd7bc67ab270de1eddebca1e739cf99a3dd63a33f51d6fd67d33379fbf2e3333fe1d57befe3afd18bf0c78f2f43bc69b6959ff5c6f36c86a395f8ff8de7994a05626dcf7e89633e7ea9b236fb25f12701e39f66a98793eb3de93df471669b047027cb2cfec111362623a8f6c9213e52049ccd5e8728084fc74bd3932232be67ceb693eb36876cfa1669e9eb389fb8d66a9b9496c597d251ff39b231b9c2d4dfe66129074ae5f8bf58c276f92b87566995fcaf0666096c86ef3fe8d4cedaf2661e6ec49d19ba9f99517abd13e2dce399aac9ebf09caf2b3f9cbf8142715e893d438c3d697bf2cbb52903553b2af4be4ef97ef2d52fa623690643cb124096ffe3ff7bffd330ffb6e8f59ffe6746ed7e8daf3dfdadde33bfff6dc07682b9d6b9faaa7eb29f769678fde081a4923da911d0db3d136ea469f247c7f1969669aa1fbddf96ade9abfe621d96c56dbabcd7172dd9cbf7f1568255aeef7daf5694513ccae5aaab7abf8ec9ab6b62d719efe76d55bfd36417aa1254f16eedd25bb5bd235bb7b1a53976f57edeebafebaad5dd7ee5bf75f37b62bdb9dedd273f7ecbe2df7eee4ddd1e9ec3478fb7ceeaabdbbffdb01b90dbd15bf6bdf91de9566a889c80ddab7f9ef5ee5e3dc4d76ee5bd77ad48196e0686df60ded4ded8dcdc5edfded3dee7dfe9ab47dc77bd77be77bf74bc0b53da80bf5613b31371bdda2373389d9a6b42fb60edf9f39ebcfa01c212035fe4d542a932b16b50e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce42217b9c8452e72918b5ce4fa3f72fd07781765ccef930500"
+
+priv fn squares() -> Vec<u8> {
+    let out = ""
+    for i in 0u64..100_000u64 { out.push("${i * i % 331},") }
+    std.bytes.of_str(out)
+}
+
+/// Unpacks a whole file, or nothing if it is refused.
+priv fn unpacked(file: [u8], max: u64) -> Option<Vec<u8>> {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let out: Vec<u8> = []
+    let window = std.Vec.zeroed_u8(WINDOW)
+    let done: Option<()> = try run(mut Tables.new(), mut window, max, { mut into =>
+        let from = at.load(.Relaxed)
+        let n = std.num.min(into.len(), file.len() - from)
+        if n > 0 { let _ = std.slice.copy_bytes(mut into, file[from..from + n]) }
+        at.store(from + n, .Relaxed)
+        .Some(n)
+    }) { mut window, to =>
+        out.push_bytes(window[START..to])
+        window.copy_within(START - HISTORY, to - HISTORY, HISTORY)
+    }
+    if done is .Some(_) { .Some(out) } else { .None }
+}
+
+/// `data` in blocks that are not compressed, of up to 40 bytes, each after an empty one that is.
+priv fn stored(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(at % 41, data.len() - at)
+        if n == 0 { n = 1 }
+        out.append_copy([2, 0, n.to_u8(), 0, 255 - n.to_u8(), 255])
+        out.push_bytes(data[at..at + n])
+        at += n
+    }
+    out.append_copy([3, 0])
+    out.push_u32_le(std.hash.crc32(data))
+    out.push_u32_le(data.len().to_u32())
+    out
+}
+
+test "every kind of block unpacks to what it was made of" {
+    let whole = squares()
+    assert unpacked(std.text.from_hex(SQUARES)?, 1_000_000) == .Some(whole.clone())
+    // Long enough to read it in several pieces, which can end between any two blocks.
+    assert unpacked(stored(whole.view_of()).view_of(), 1_000_000) == .Some(whole)
+    let phrase = "to be or not to be, that is the question. ".repeat(6)
+    assert unpacked(std.text.from_hex(FIXED)?, 1_000) == .Some(std.bytes.of_str(phrase))
+    assert unpacked(stored([]).view_of(), 0) == .Some([])
+}
+
+test "a file can be several in a row, with zeros at the end" {
+    let file = std.text.from_hex(FIXED)?
+    let once = unpacked(file.view_of(), 1_000) ?? []
+    let twice = file.clone()
+    twice.append_copy(file)
+    twice.append_move(std.Vec.zeroed_u8(300))
+    let expected = once.clone()
+    expected.append_copy(once)
+    assert !once.is_empty() && unpacked(twice.view_of(), 1_000) == .Some(expected)
+    twice.push(1)
+    assert unpacked(twice.view_of(), 1_000) is .None
+}
+
+test "a cut or damaged file is refused" {
+    let file = std.text.from_hex(FIXED)?
+    for n in 0..file.len() { assert unpacked(file[0..n], 1_000) is .None }
+    // Not the date and the system in the header, nor the bits that fill the last byte: nobody uses them.
+    for i in 0..file.len() {
+        if i >= 4 && i < 10 || i == file.len() - 9 { continue }
+        let damaged = file.clone()
+        damaged[i] ^= 0x10
+        assert unpacked(damaged.view_of(), 1_000) is .None
+    }
+}
+
+test "a file cannot unpack to more than it may" {
+    let file = std.text.from_hex(SQUARES)?
+    let size = squares().len()
+    assert unpacked(file.view_of(), size) is .Some(_)
+    assert unpacked(file.view_of(), size - 1) is .None
+}

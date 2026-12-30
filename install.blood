@@ -347,6 +347,10 @@ priv fn first_error(messages: Vec<str>) fails { pmblood.Error } {
 /// How many packages may go first, on a connection of their own.
 const FIRST: u64 = 48
 
+/// How many threads, besides one for each processor, unpack large tarballs while they download. They
+/// mostly wait.
+const FOLLOWERS: u64 = 2
+
 /// How many times to ask for a tarball when the connection breaks.
 pub const ATTEMPTS: u64 = 4
 
@@ -365,9 +369,6 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>, attem
     let large = pmblood.store.Range { from: 0, to: ordered.len() }
     ordered.append_move(move others)
     let small = pmblood.store.Range { from: large.to, to: ordered.len() }
-    let workers: Vec<u64> = []
-    for i in 0..std.tasks.Tasks.width() { workers.push(i) }
-
     let last = attempt >= ATTEMPTS
     let ready: std.sync.Channel<u64> = std.sync.Channel.unbounded()
     let (download, outcomes) = scope {
@@ -379,10 +380,13 @@ priv fn fetch(site: pmblood.store.Site, move jobs: Vec<pmblood.store.Job>, attem
             std.sync.Channel.close(ready)
             if one.is_empty() { two } else { one }
         }
-        let outcomes = std.tasks.par_map_dynamic(workers.view_of(), 1, { i =>
-            let role: pmblood.store.Role = if i == 0 { .Finished } else if i <= 2 { .Large } else { .Any }
-            pmblood.store.install_ready(site, ordered, large, role, ready)
-        })
+        let workers: Vec<std.tasks.Task<pmblood.store.Outcome, std.tasks.NoError>> = Vec.new()
+        for _ in 0..FOLLOWERS { workers.push(fork { pmblood.store.install_ready(site, ordered, large, .Large, ready) }) }
+        for _ in 0..std.tasks.Tasks.width() {
+            workers.push(fork { pmblood.store.install_ready(site, ordered, large, .Finished, ready) })
+        }
+        let outcomes: Vec<pmblood.store.Outcome> = []
+        for worker in move workers { outcomes.push(worker.join_ok()) }
         (feeder.join_ok(), move outcomes)
     }
     std.sync.Channel.release(move ready)

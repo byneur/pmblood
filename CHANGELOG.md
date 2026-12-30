@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Installs from scratch take about 15% less time and use about 18% less CPU. [How it compares now](https://github.com/byneur/pmblood#performance).
+- They use more memory than before: 56 MiB instead of 38 in the same project.
+
 ## 0.1.0
 
 The first version of pmblood, a dependency manager for npm projects written in Blood.

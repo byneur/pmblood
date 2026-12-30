@@ -34,8 +34,10 @@ try() {
 }
 
 check() {
-    local fault=$1 here=$work/$1
-    try "$fault" 2 0.3 || { echo "$fault: did not recover"; cat "$here/out"; return 1; }
+    local fault=$1 here=$work/$1 times=2
+    # Three attempts call curl four times, so only the last one is left.
+    [ "$fault" != silent ] || times=4
+    try "$fault" "$times" 0.3 || { echo "$fault: did not recover"; cat "$here/out"; return 1; }
     diff -r --no-dereference "$work/good-store/links" "$here/store/links" || return 1
     echo "$fault: recovered with nothing missing"
     if try "$fault" 1000 0.01; then echo "$fault: claimed success"; return 1; fi
