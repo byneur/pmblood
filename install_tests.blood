@@ -46,3 +46,10 @@ test "if one workspace cannot be swapped, all of them go back" {
         for path in ["/app/node_modules/x", "/app/ui/node_modules/x"] { assert std.sys.Fs.read_text(path)? == "old" }
     }
 }
+
+test "a system that can also run musl programs is still a glibc one" {
+    let (debian, alpine) = ("#!/bin/bash\n# This file is part of the GNU C Library.", "#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list -- \"$$@\"")
+    assert libc_of(debian, true, true) == "glibc" && libc_of(debian, false, true) == "glibc"
+    assert libc_of(alpine, true, false) == "musl" && libc_of(alpine, true, true) == "musl"
+    assert libc_of("", true, false) == "musl" && libc_of("", true, true) == "glibc" && libc_of("", false, false) == "glibc"
+}

@@ -260,13 +260,20 @@ pub fn host() -> pmblood.lock.Platform needs { std.sys.Fs, std.sys.Env } fails {
     }
     match std.os.target() {
         .Linux => {
-            let loader = if cpu == "x64" { "/lib/ld-musl-x86_64.so.1" } else { "/lib/ld-musl-aarch64.so.1" }
-            let libc = if std.sys.Fs.exists(loader)? { "musl" } else { "glibc" }
-            pmblood.lock.Platform { os: "linux", cpu, libc }
+            let ldd: Option<str> = try std.sys.Fs.read_text("/usr/bin/ldd")
+            let (musl, glibc) = if cpu == "x64" { ("/lib/ld-musl-x86_64.so.1", "/lib64/ld-linux-x86-64.so.2") } else { ("/lib/ld-musl-aarch64.so.1", "/lib/ld-linux-aarch64.so.1") }
+            pmblood.lock.Platform { os: "linux", cpu, libc: libc_of(ldd ?? "", std.sys.Fs.exists(musl)?, std.sys.Fs.exists(glibc)?) }
         },
         .MacOs => pmblood.lock.Platform { os: "darwin", cpu, libc: "" },
         _ => fail pmblood.Error { message: "pmblood does not support this system yet" },
     }
+}
+
+/// Which C library programs use. Some systems have the loaders of both, but `ldd`, a script, is from
+/// the one that the system itself uses.
+priv fn libc_of(ldd: str, has_musl: bool, has_glibc: bool) -> str {
+    let is_musl = if ldd.is_empty() { has_musl && !has_glibc } else { ldd.contains("musl") }
+    if is_musl { "musl" } else { "glibc" }
 }
 
 pub fn store_root() -> str needs { std.sys.Env } fails { pmblood.Error } {

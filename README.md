@@ -4,13 +4,24 @@ Gestor de dependencias para proyectos de npm, escrito en [Blood](https://github.
 
 Es experimental: Blood aún no es estable.
 
-## Uso
+## Instalar pmblood
 
-Necesita Linux (x64 o arm64) y `curl` 7.75 o posterior. No necesita npm.
+Es un solo archivo, para cualquier Linux x64 o arm64 con `curl` 7.75 o posterior. No necesita npm.
 
 ```sh
-blood build pmblood.main -o pmblood    # compilar, con Blood 0.0.26
+f=pmblood-linux-$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')
+curl -fL --remote-name-all "https://github.com/byneur/pmblood/releases/latest/download/{$f,SHA256SUMS}" &&
+sha256sum --check --ignore-missing SHA256SUMS &&
+install -D "$f" ~/.local/bin/pmblood && rm "$f" SHA256SUMS
+```
 
+Si después `pmblood` no se encuentra, añade `~/.local/bin` a tu `PATH`. Los ejecutables los compila GitHub desde este código, y puedes comprobarlo con `gh attestation verify ~/.local/bin/pmblood --repo byneur/pmblood`.
+
+Para compilarlo tú, con Blood 0.0.26: `blood build pmblood.main -o pmblood`.
+
+## Uso
+
+```sh
 pmblood install          # instala lo que dice pmblood.lock; si no existe, elige las versiones y lo crea
 pmblood ci               # lo mismo, pero falla si no hay pmblood.lock
 pmblood install --prod   # sin dependencias de desarrollo
@@ -112,7 +123,7 @@ node tests/hostile.js       # tarballs, lockfiles y repositorios maliciosos
 node tests/choose.js 100    # elige versiones en un registro inventado y en 100 proyectos al azar
 ```
 
-GitHub ejecuta todo esto en cada cambio.
+GitHub ejecuta todo esto en cada cambio, en x64 y en arm64. Una etiqueta como `v0.1.0` publica esa versión.
 
 | Archivo | Qué hace |
 |---|---|

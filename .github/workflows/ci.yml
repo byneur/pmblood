@@ -4,14 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # before a release
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - { name: x64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,7 +31,18 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
-      - run: blood build pmblood.main -o pmblood
+      - name: Build the executable of the releases, which works on any Linux
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q musl-dev
+          BLOOD_CPU=generic blood build pmblood.main --target ${{ matrix.target }} -o pmblood
+          file pmblood | grep "statically linked"
+      - name: Install on Alpine, which has no glibc
+        run: |
+          docker run --rm -v "$PWD:/src:ro" alpine:3.22 sh -ec '
+            apk add -q curl nodejs
+            cp -r /src/bench/project /app && cd /app
+            /src/pmblood install
+            echo "import \"vite\"" > try.mjs && node try.mjs'
       - name: Compare a real install with npm
         run: tests/compare-with-npm.sh
       - name: Damage, delete and move things around the store
@@ -36,3 +53,12 @@ jobs:
         run: node tests/choose.js 100
       - name: Install over a network that breaks
         run: tests/broken-network.sh
+      - name: Keep the executable for the release
+        if: github.ref_type == 'tag'
+        run: cp pmblood pmblood-linux-${{ matrix.name }}
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pmblood-linux-${{ matrix.name }}
+          path: pmblood-linux-${{ matrix.name }}
+          if-no-files-found: error
